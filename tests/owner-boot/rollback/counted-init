@@ -1,0 +1,73 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced only by the signed test UKIs. The fixture has one fixed-size,
+# writable, virtual FAT volume. No production EFI paths are used.
+mount_approved_pair() {
+    [[ -f /etc/approved-a.sha256 ]] || stop_guest 'prior system retired'
+    mkdir -p /efi
+    mount -t vfat -o ro,nosuid,nodev,noexec,iocharset=utf8 "/dev/$1" /efi
+    sha256sum --check --quiet /etc/approved-a.sha256 || stop_guest 'fallback UKI mismatch'
+}
+
+check_loader() {
+    local node esp="" count=0 selected id slot path
+    [[ $$ == 1 ]] || stop_guest "test requires init"
+    grep -qw aurora_counted_guest=1 /proc/cmdline
+    for node in /sys/block/vd*; do
+        [[ -r $node/serial && $(<"$node/serial") == counted-esp ]] || continue
+        esp=${node##*/}
+        count=$((count+1))
+    done
+    [[ $count == 1 && $esp =~ ^vd[a-z]+$ ]] || stop_guest 'ambiguous test ESP'
+    [[ $(<"/sys/block/$esp/size") == 524288 && $(<"/sys/block/$esp/ro") == 0 ]] || stop_guest 'test ESP geometry'
+    [[ $(blkid -p -s TYPE -o value "/dev/$esp") == vfat ]] || stop_guest 'test ESP filesystem'
+    printf '%s\n' "$esp" >/run/counted-esp
+    read -r slot _ </etc/roots
+    [[ $slot == A || $slot == B ]]
+    id=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+    selected=$(dd if="/sys/firmware/efi/efivars/LoaderEntrySelected-$id" bs=1 skip=4 status=none | tr -d '\000')
+    echo "LOADER $slot $selected"
+    case "$slot:$selected" in
+        A:aurora-1.efi|B:aurora-2.efi) ;;
+        *) stop_guest 'unexpected loader selection' ;;
+    esac
+    if [[ -e /sys/firmware/efi/efivars/LoaderBootCountPath-$id ]]; then
+        [[ $slot == B ]] || stop_guest 'unexpected count on fallback'
+        path=$(dd if="/sys/firmware/efi/efivars/LoaderBootCountPath-$id" bs=1 skip=4 status=none | tr -d '\000')
+        [[ ${path,,} == '\efi\linux\aurora-2+0-1.efi' ]] || stop_guest 'unexpected charged path'
+        mount_approved_pair "$esp"
+        [[ -f /efi/EFI/Linux/aurora-2+0-1.efi && ! -e /efi/EFI/Linux/aurora-2.efi ]] || stop_guest 'missing charged entry'
+        umount /efi
+        # Reboot after a userspace failure only on the one charged trial.
+        mkdir -p /run/systemd/system/rollback-check.service.d
+        printf '[Unit]\nFailureAction=reboot-force\n' >/run/systemd/system/rollback-check.service.d/trial.conf
+        : >/run/counted-trial
+        echo 'COUNTED attempting B'
+    fi
+}
+
+recover_counted() {
+    local slot=$1 esp entry bad
+    [[ $slot == B ]] || stop_guest 'no healthy fallback'
+    esp=$(< /run/counted-esp)
+    mount_approved_pair "$esp"
+    if [[ -f /run/counted-trial ]]; then
+        # systemd-boot has already charged the attempt.
+        [[ -f /efi/EFI/Linux/aurora-2+0-1.efi ]] || stop_guest 'trial was not charged'
+    else
+        # A confirmed UKI has no counter. Retire that entry on this test
+        # ESP only after verifying the exact A UKI approved inside B.
+        entry=/efi/EFI/Linux/aurora-2.efi
+        bad=/efi/EFI/Linux/aurora-2+0-1.efi
+        [[ -f $entry && ! -e $bad ]] || stop_guest 'inconsistent ESP state'
+        mount -o remount,rw,nosuid,nodev,noexec /efi
+        mv -T --no-clobber "$entry" "$bad"
+        sync
+        [[ ! -e $entry && -f $bad ]] || stop_guest 'could not exhaust B'
+        echo 'COUNTED exhausted confirmed B'
+    fi
+    umount /efi
+    echo 'COUNTED restart for A'
+    systemctl --force --force reboot
+    exit 1
+}

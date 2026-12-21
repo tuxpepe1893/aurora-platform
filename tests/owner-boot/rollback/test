@@ -2,7 +2,15 @@
 # SPDX-License-Identifier: MIT
 # Build and boot a direct signed UKI with two authenticated root choices.
 set -euo pipefail
-[[ $EUID != 0 && $# -le 2 ]] || exit 2
+[[ $EUID != 0 ]] || exit 2
+second=
+if [[ ${1:-} == --counted ]]; then
+    [[ $# -ge 2 ]] || exit 2
+    second=$(realpath -e "$2")
+    [[ $second == */usr/lib/modules/"${second##*/}" && -f $second/vmlinuz ]]
+    shift 2
+fi
+[[ $# -le 2 ]] || exit 2
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
@@ -66,6 +74,12 @@ timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
     { tail -c 2000 setup.log; exit 1; }
 grep -F 'PASS initialized LUKS2 guest data' setup.log || { tail -c 2000 setup.log; exit 1; }
 mkfs.ext4 -q -F other.img 16M
+if [[ -n $second ]]; then
+    [[ ${second##*/} != "$release" ]]
+    mkdir system/efi
+    "$install_tool" -D "$work/system" -l -a /usr/lib/systemd/systemd-bless-boot
+    install -m755 "$here/counted-good" system/usr/libexec/counted-good
+fi
 for slot in B A; do
     echo "$slot" >system/etc/slot
     mkfs.ext4 -q -b 4096 -d system -O ^has_journal -E lazy_itable_init=0 -F "$slot.img" 12288
@@ -96,6 +110,12 @@ fi
 "$provision" --set-pk "$owner" "$keys/PK.crt" --add-kek "$owner" "$keys/KEK.crt" \
     --add-db "$owner" "$keys/db.crt" --secure-boot --output-json vars.json
 unset PYTHONPATH
+fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
+if [[ -n $second ]]; then
+    # shellcheck source=counted-cases
+    source "$here/counted-cases"
+    exit 0
+fi
 mkfs.fat -C -F 32 esp.img 131072
 mmd -i esp.img ::/EFI ::/EFI/BOOT
 publish() {
@@ -105,7 +125,6 @@ publish() {
     mcopy -o -i esp.img "$root/direct.efi" ::/EFI/BOOT/BOOTAA64.EFI
 }
 publish
-fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
 truncate -s 48M partial.img
 dd if=B.img of=partial.img bs=4096 count=4 conv=notrunc status=none
 boot() {

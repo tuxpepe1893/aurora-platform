@@ -46,6 +46,11 @@ state=${disks[persistent]:-}
 [[ $(blkid -p -s UUID -o value "/dev/$state") == "$(< /etc/state.uuid)" ]] || stop_guest 'wrong state'
 key=${disks[test-key]:-}
 [[ -n $key && $(<"/sys/block/$key/ro") == 1 && $(<"/sys/block/$key/size") == 1 ]] || stop_guest 'missing key'
+if [[ -f /etc/counted-init ]]; then
+    # shellcheck source=counted-init
+    source /etc/counted-init
+    check_loader
+fi
 skip_candidate=no
 if [[ -d /etc/trial ]]; then
     # shellcheck source=trial-init
@@ -73,6 +78,7 @@ while read -r slot hash <&3; do
         dmsetup status system | grep -Eq 'verity C'
         echo "REJECT $slot integrity"
         dmsetup remove --noudevsync system
+        if [[ -f /etc/counted-init ]]; then recover_counted "$slot"; fi
         continue
     fi
     dmsetup status system | grep -Eq 'verity V'
