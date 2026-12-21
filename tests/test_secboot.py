@@ -1058,6 +1058,23 @@ class SecurePathTests(TempCase):
         self.assertIn('no verified UKI', r.stderr)
         self.assertFalse((fx.esp / sb.SAVED_LOADER).exists())
 
+    def test_owner_signed_non_uki_is_not_a_boot_candidate(self):
+        fx = self.ready()
+        loader = fx.esp / sb.BOOT_LOADER
+        previous = loader.read_bytes()
+        subprocess.run([str(fx.bin / 'sbsign'), '--key', str(fx.keys / 'db.key'),
+                        '--cert', str(fx.keys / 'db.crt'), '--output', str(fx.uki()), str(loader)],
+                       env=fx.env, check=True)
+        r = fx.run('uki', 'verify')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f'{fx.uki()}: not-uki', r.stdout)
+        r = fx.run('enable')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no verified UKI', r.stderr)
+        self.assertEqual(loader.read_bytes(), previous)
+        self.assertFalse((fx.esp / sb.SAVED_LOADER).exists())
+        self.assertIn('SECURE_PATH=no', fx.conf())
+
     def test_enable_installs_the_newest_and_disable_restores_shim(self):
         fx = self.ready()
         shim = (fx.esp / 'EFI/BOOT/BOOTAA64.EFI').read_bytes()
@@ -1930,6 +1947,32 @@ class Stage1Tests(TempCase):
         fx = self.ready(extra='STAGE2_SECVER=0\n')
         r = fx.run('stage1', 'build', '--audit', '--min-secver', '2')
         self.assertIn('below the Stage 1 floor', r.stderr)
+
+    def test_enforce_requires_the_uefi_seed_on_each_signed_image(self):
+        fx = self.ready()
+        (fx.root / 'usr/share/aurora').mkdir(parents=True)
+        (fx.root / 'usr/share/aurora/stage2-sign-hook').touch()
+        fx.run('keys', 'create').check_returncode()
+        fx.run('uki', 'build', KVER).check_returncode()
+        fx.run('enable').check_returncode()
+        self.record(fx)
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        fx.run('stage2', 'sign').check_returncode()
+        good = boot.read_bytes()
+        old = fx.root / 'legacy.bin'
+        old.write_bytes(stage2_image(uboot='none'))
+        for path in (boot, nxt):
+            with self.subTest(path=path.name):
+                boot.write_bytes(good)
+                subprocess.run([sys.executable, str(Path(AURA) / 'tools/secboot_sign.py'), 'sign-image',
+                                '--key', str(fx.keys / 'stage2.key'), '--secver', '1', str(old), str(path)],
+                               check=True, capture_output=True)
+                fx.run('stage2', 'verify').check_returncode()
+                r = fx.run('stage1', 'build', '--enforce', '--volume', 'Fedora')
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f'{path} has no unique U-Boot Secure Boot seed region', r.stderr)
+                self.assertFalse((self.objects(fx) / 'stage1-enforce.macho').exists())
 
     def test_enforce_holds_staged_next_to_secver_floor(self):
         fx = self.ready(extra='STAGE2_SECVER=3\n')
