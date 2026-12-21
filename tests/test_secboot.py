@@ -1657,6 +1657,7 @@ INSTALLER = os.environ.get('AURORA_TEST_INSTALLER') or (
     str(ROOT.parent / 'aurora-installer') if (ROOT.parent / 'aurora-installer/macOS/scripts').is_dir() else None)
 HAVE_AURA = all(os.path.exists(os.path.join(AURA, 'tools', n)) for n in
                 ('fill_stage1_config.py', 'secboot_sign.py', 'macho_boot_object.py', 'recovery/enroll-stage1.sh'))
+HAVE_PAYLOAD_TOOLS = HAVE_AURA and 'def sign_enforced_payloads(' in (Path(AURA) / 'tools/secboot_sign.py').read_text()
 ESP_UUID = '5a3c8f1e-2b4d-4c6e-8f00-1234567890ab'
 SEED = bytes(range(32))
 
@@ -1703,6 +1704,13 @@ def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
                'twice': gzip.compress(uboot_image(), mtime=0) * 2,
                'malformed': gzip.compress(uboot_image(8192), mtime=0)}[uboot]
     return bytes(head) + b'\xd0\x0d\xfe\xed' + bytes(60) + payload + lines
+
+
+def enforcing_image(key=SEED, floor=1):
+    image = bytearray(stage2_image())
+    marker = sb.S2_ENFORCE_MAGIC + sb.ed25519_public(key) + struct.pack('<I', floor)
+    image[0x9400:0x9400 + len(marker)] = marker
+    return bytes(image)
 
 
 def uboot_seed(stage2):
@@ -2032,6 +2040,9 @@ class Stage1Tests(TempCase):
         v = fx.run('stage2', 'verify')
         self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
         self.assertEqual(v.stdout.count(': verified'), 2)
+        strict = fx.run('stage2', 'verify', '--require-payloads')
+        self.assertEqual(strict.returncode, 1, strict.stdout)
+        self.assertEqual(strict.stdout.count('no-enforced-payloads'), 2)
         chk = subprocess.run([sys.executable, os.path.join(AURA, 'tools/secboot_sign.py'), 'verify', '--pub',
                               str(fx.keys / 'stage2.pub'), str(boot)], capture_output=True, text=True)
         self.assertEqual(chk.returncode, 0, chk.stdout)
@@ -2274,6 +2285,159 @@ class Stage1Tests(TempCase):
         r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sb.uboot_seed_state((fx.root / 'out.bin').read_bytes()), 'empty')
+
+    def test_outer_verification_requires_success_and_explicit_verdict(self):
+        fx = self.ready()
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        tool = fx.root / 'usr/share/aura/tools/secboot_sign.py'
+        for code, output in ((1, 'image trailer: verified'), (0, ''), (0, 'image trailer: signed')):
+            with self.subTest(code=code, output=output):
+                tool.write_text(f'print({output!r})\nraise SystemExit({code})\n')
+                r = fx.run('stage2', 'verify')
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn('bad-signature', r.stdout)
+
+    def test_enforcing_template_needs_signing_and_compatible_tools(self):
+        self.assertFalse(sb.enforced_stage2(stage2_image(lines=sb.S2_ENFORCE_MAGIC)))
+        image = enforcing_image()
+        for invalid in (image[:0x10000], image.replace(b'STACKBOT', bytes(8))):
+            with self.assertRaisesRegex(sb.Refusal, 'load header and payloads'):
+                sb.enforced_stage2(invalid)
+        fx = self.ready(extra='STAGE2_SIGN=no\n')
+        (fx.root / 'in.bin').write_bytes(image)
+        dst = fx.root / 'out.bin'
+        dst.write_bytes(b'previous')
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('requires signing', r.stderr)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SIGN=yes\n')
+        # Simulate an installed aura from before dual signing.
+        with (fx.root / 'usr/share/aura/tools/secboot_sign.py').open('a') as tool:
+            tool.write("\nglobals().pop('sign_enforced_payloads', None)\n")
+        r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn('payload signing and verification', r.stderr)
+        self.assertEqual(dst.read_bytes(), b'previous')
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_enforcing_stage2_signs_the_seeded_payload_and_the_image(self):
+        fx = self.ready()
+        boot = fx.esp / 'm1n1/boot.bin'
+        template = enforcing_image()
+        boot.write_bytes(template)
+        self.assertIn('needs U-Boot Secure Boot keys', fx.run('stage2', 'sign').stderr)
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertIn('BOOTAA64.EFI', fx.run('stage2', 'sign').stderr)
+        self.assertEqual(boot.read_bytes(), template)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first = boot.read_bytes()
+        body = first[:sb.read_trailer(first)[0]]
+        tail = sb.payload_region(body)
+        self.assertEqual(tail[:12], b'aura_sig' + struct.pack('<I', 4096))
+        self.assertEqual(tail[4096:4100], b'\xd0\x0d\xfe\xed')
+        self.assertEqual(sb.uboot_seed_state(body), 'owner keys')
+        self.assertEqual(fx.run('stage2', 'verify', '--require-payloads').returncode, 0)
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        self.assertEqual(boot.read_bytes(), first)
+        src, dst = fx.root / 'in.bin', fx.root / 'out.bin'
+        src.write_bytes(template)
+        self.assertEqual(fx.run('stage2', 'hook', '/in.bin', '/out.bin').returncode, 0)
+        self.assertEqual(dst.read_bytes(), first)
+        for bad in (enforcing_image(key=bytes(32)), enforcing_image(floor=2)):
+            src.write_bytes(bad)
+            r = fx.run('stage2', 'hook', '/in.bin', '/out.bin')
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertEqual(dst.read_bytes(), first)
+        fx.write_conf('owner', 'ESP=/boot/efi\nSTAGE2_SECVER=2\n')
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        updated = boot.read_bytes()
+        self.assertEqual(len(updated), len(first))
+        self.assertIn('verified, key id', fx.run('stage2', 'verify', '--require-payloads').stdout)
+        self.assertEqual(struct.unpack_from('<I', sb.read_trailer(updated)[1], 28)[0], 2)
+        fx.write_conf('owner', 'ESP=/boot/efi\n')
+        self.assertIn('refusing to lower', fx.run('stage2', 'sign').stderr)
+        self.assertEqual(boot.read_bytes(), updated)
+        boot.write_bytes(first[:100] + b'X' + first[101:])
+        self.assertIn('image signature did not verify', fx.run('stage2', 'sign').stderr)
+        # An otherwise valid outer signature cannot replace the payload
+        # record or give the payload a different security version.
+        tool = sb.aura_signer(sb.System(str(fx.root)), None)
+        for inner, version in ((body[:-len(tail)] + tail[4096:], 1), (body, 2)):
+            record, _ = tool.make_record(SEED, inner, version)
+            boot.write_bytes(inner + record + struct.pack('<Q', len(inner)) + tool.FOOTER)
+            r = fx.run('stage2', 'verify')
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn('bad-payloads', r.stdout)
+            original = boot.read_bytes()
+            self.assertEqual(fx.run('stage2', 'sign').returncode, 1)
+            self.assertEqual(boot.read_bytes(), original)
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_strict_enrolment_requires_measured_active_and_signed_staged_payloads(self):
+        fx = self.ready()
+        self.assertEqual(fx.run('keys', 'create').returncode, 0)
+        self.assertEqual(fx.run('uki', 'build', KVER).returncode, 0)
+        self.assertEqual(fx.run('enable').returncode, 0)
+        boot = fx.esp / 'm1n1/boot.bin'
+        nxt = fx.esp / 'm1n1/boot.bin.next'
+        nxt.write_bytes(boot.read_bytes())
+        boot.write_bytes(enforcing_image())
+        self.assertEqual(fx.run('stage2', 'sign').returncode, 0)
+        self.record(fx)
+        marker = fx.root / 'usr/share/aurora/stage2-sign-hook'
+        marker.parent.mkdir()
+        marker.touch()
+        args = ('stage1', 'build', '--enforce', '--require-payloads')
+        self.assertIn('no-enforced-payloads', fx.run(*args).stderr)
+        nxt.write_bytes(boot.read_bytes())
+        self.assertIn('measurement', fx.run(*args).stderr)
+        self.assertFalse((self.objects(fx) / 'stage1-enforce.macho').exists())
+        image = boot.read_bytes()
+        body = image[:sb.read_trailer(image)[0]]
+        node = fx.root / 'proc/device-tree/chosen/aurora,boot-security'
+        (node / 'measurement@0/sha256').write_bytes(hashlib.sha256(body).digest())
+        self.assertIn('UEFI handoff', fx.run(*args).stderr)
+        for field, value in (('stage', 'stage2'), ('policy', 'enforce'),
+                             ('flavour', 'secure'), ('uefi-secure-boot', 'enforcing')):
+            (node / field).write_bytes(value.encode() + b'\0')
+        self.assertIn('lacks verified stage2 payloads', fx.run(*args).stderr)
+        loader = fx.esp / sb.BOOT_LOADER
+        payloads = sb.payload_region(body)[4096:]
+        for i, (stage, component, source) in enumerate((('stage2', 'payloads', payloads), ('stage2', 'dtb', b'dtb'),
+                                                        ('stage2', 'kernel', b'kernel'),
+                                                        ('u-boot', 'efi-image', loader.read_bytes())), 1):
+            entry = node / f'measurement@{i}'
+            entry.mkdir()
+            for field, value in (('stage', stage), ('component', component),
+                                 ('policy', 'enforce'), ('verdict', 'verified')):
+                (entry / field).write_bytes(value.encode() + b'\0')
+            (entry / 'sha256').write_bytes(hashlib.sha256(source).digest())
+        for field in ('security-version', 'key-id'):
+            shutil.copyfile(node / 'measurement@0' / field, node / 'measurement@1' / field)
+        for prop, value, reason in (('flavour', b'dev\0', 'UEFI handoff'),
+                                    ('uefi-secure-boot', b'audit\0', 'UEFI handoff'),
+                                    ('state', b'verified\0', 'UEFI handoff'),
+                                    ('measurement@1/sha256', b'x' * 32, 'measured Stage 2 payloads'),
+                                    ('measurement@2/policy', b'audit\0', 'lacks verified stage2 dtb'),
+                                    ('measurement@3/verdict', b'measured\0', 'lacks verified stage2 kernel'),
+                                    ('measurement@4/sha256', b'x' * 32, 'differs from the UKI')):
+            path = node / prop
+            before = path.read_bytes()
+            path.write_bytes(value)
+            self.assertIn(reason, fx.run(*args).stderr)
+            self.assertFalse((self.objects(fx) / 'stage1-enforce.macho').exists())
+            path.write_bytes(before)
+        r = fx.run(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.objects(fx) / 'stage1-enforce.macho').exists())
+        (node / 'measurement@0/policy').write_bytes(b'enforce\0')
+        self.assertIn('UEFI handoff', fx.run(*args).stderr)
+        (node / 'state').write_bytes(b'verified\0')
+        r = fx.run(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_stage2_hook(self):
         fx = self.ready()

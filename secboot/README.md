@@ -145,22 +145,40 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   armed, and each Stage 2 has a U-Boot seed whose keys verify the installed UKI. Stage 2 signing must be on,
   and the updater must sign (`/usr/share/aurora/stage2-sign-hook` or
   `/etc/aurora/stage2-sign-hook`) or `--sign-stage2-by-hand` is given.
+  Add `--require-payloads` to `stage1 build --enforce` to check that both images enforce signed
+  payloads. This mode checks the active image and payloads against this boot's measurements, requires
+  verified DTB and kernel records under enforcement and matches the installed UKI to a verified
+  U-Boot EFI measurement. These checks apply when creating the object. Enrolment still requires Recovery.
 - `stage2 sign [--path P]`: sign the Stage 2 Stage 1 loads (and a staged `.next`) with `stage2.key`, through
   aura's `secboot_sign.py sign-image`; an existing trailer is replaced. Refused when Stage 2 signing is off.
   Before signing it puts the `seed` of `KEY_DIR`'s PK, KEK and db in Stage 2's U-Boot (aurora-silicon/u-boot `aurora-wip`): the
   fixed 16 KiB region of its built-in variable seed that ends in `AURORA-UEFI-SEED`, raw or inside the gzip member
   update-aura writes. The signature then covers the keys, so Stage 1 checks them with the rest. Signing is refused
   unless the Stage 2 holds exactly one such region, well formed; without UEFI keys the region is left empty, with a
-  warning, only while Stage 1 is not enforcing.
+  warning, only while neither stage enforces.
   Every file (Stage 2 and a staged `.next`) is checked before any is written. Also refused (and `stage2 hook` leaves Stage 2 unsigned, or fails under `STAGE2_SIGN=yes`) when this Mac's Stage 1
   (`aurora,aura-stage1-version`, or `asahi,m1n1-stage1-version` from aura builds before the rename) is older than aura 1.0.0b11 and the Stage 2 does not step over an image trailer
   (aura#710; it looks for the line aura#711 logs, or #710's own): such a Stage 1 appends its ESP, NVMe and trial lines after the trailer, and an older Stage 2 stops there.
-- `stage2 verify [--path P]`: each file's verdict against `stage2.pub` and what its U-Boot seed holds (`owner keys`,
-  `empty`, `none` or `unreadable`); exit 1 unless all verify.
+- `stage2 verify [--path P] [--require-payloads]` checks each file against `stage2.pub` and reports
+  what its U-Boot seed holds (`owner keys`, `empty`, `none` or `unreadable`). It exits 1 unless all verify.
+  An enforcing Stage 2 must pass both signature checks. With `--require-payloads`, an image without
+  the enforcing policy also fails.
 - `stage2 hook IN OUT`: for updaters (update-aura's `bootchain.py`): write `IN` to `OUT`, signed when Stage 2
   signing is on, unchanged otherwise (also when the configuration is absent, or when the Stage 2's aura is
   older than 1.0.0b11 and cannot skip a trailer, unless `STAGE2_SIGN=yes`). Signing is deterministic, so the
   same input gives the same output. Exit 1 fails the update and the updater keeps the last Stage 2.
+
+An owner-built enforcing Stage 2 declares its public key and security-version floor in the
+`AURORA-S2-ENF01` descriptor in the aura executable. This descriptor identifies the build.
+The executable itself must come from a trusted build. Stage 1 authenticates it at boot.
+For these builds both signing commands require compatible aura tools, the matching owner key,
+UEFI keys and an installed UKI that the new U-Boot verifies, even during an audit boot.
+After filling the UEFI seed, aura signs the DTBs, U-Boot and configuration as one payload.
+The outer signature covers the executable, the payload record and those same bytes.
+Both records must use the same key and security version. Re-signing validates existing
+records before replacing them and refuses to lower the version. The update hook refuses
+unsigned fallback for this build. An image-only signature on a legacy build still verifies
+without `--require-payloads`.
 
 When the running Stage 1 records an enforcing policy, both `stage2 sign` and `stage2 hook` require
 the signing key ID verified at boot and a U-Boot seed that verifies the installed

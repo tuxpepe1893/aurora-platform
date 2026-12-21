@@ -129,9 +129,15 @@ It refuses unless all of these hold:
   the floor; no trial is armed;
 - Stage 2 signing is on and the updater signs (or you pass `--sign-stage2-by-hand` and promise to sign
   after every update);
-- when the Stage 2's U-Boot has a Secure Boot seed region (aurora-silicon/u-boot#78), that region holds
-  your keys (`keys create`, then `stage2 sign`) and `EFI/BOOT/BOOTAA64.EFI` is a UKI they verify
-  (`uki build`, `enable`): under an enforcing Stage 1 that U-Boot boots nothing else.
+- each Stage 2 has a U-Boot Secure Boot seed region holding your keys. The keys must verify the UKI at
+  `EFI/BOOT/BOOTAA64.EFI`. Under an enforcing Stage 1 that U-Boot boots only this file.
+
+For independent payload checks, use an enforcing Stage 2 built for your owner key and a compatible
+updater. Keep Stage 1 in audit until the signed trial has booted and committed. Then run
+`aurora-secboot stage2 verify --require-payloads` and add `--require-payloads` to the Stage 1
+build above. This checks the image and payload signatures and the handoff through U-Boot to the
+installed UKI against this boot's record. A legacy Stage 2 with only an image signature fails
+these checks. See [README.md](README.md) for the build requirements.
 
 It writes `stage1-enforce.macho` with the audit object as its rollback. Enrol it from 1TR the same way.
 From then on this install's Stage 1 starts only a Stage 2 signed with your key, and the secure flavour
@@ -157,5 +163,5 @@ you enrol another Stage 1 from 1TR.
 Root on this install can still sign with the key. Another OS on the disk can't make this install boot
 its Stage 2 any more, but it can still wipe the install or make itself the default startup disk and show
 a lookalike unlock prompt, so check which volume you start. U-Boot Secure Boot with your own keys and
-signed UKIs (`keys create`, `uki build`, `enable`, `stage2 sign`) come before enforce whenever the
-Stage 2's U-Boot has a Secure Boot seed region; see [own-keys.md](own-keys.md) and [README.md](README.md).
+signed UKIs (`keys create`, `uki build`, `enable`, `stage2 sign`) come before enforce.
+See [own-keys.md](own-keys.md) and [README.md](README.md).
