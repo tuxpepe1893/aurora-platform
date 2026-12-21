@@ -1,9 +1,22 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Boot a test UKI under the QEMU variable service with disposable keys.
-# Invoke via verify-boot-offline.py, never with the live ESP.
+# Invoke via the owner-boot Python helpers with a private test ESP.
 set -euo pipefail
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+# Keep the original positional invocation and KVM defaults.
+cpu=(-cpu host -accel kvm)
+boot_timeout=100s
+refusal_timeout=20s
+case ${1:-} in
+    --tcg)
+        cpu=(-cpu max -accel tcg)
+        boot_timeout=180s
+        refusal_timeout=35s
+        shift
+        ;;
+    --kvm) shift ;;
+esac
 [[ $EUID != 0 && ( $# == 2 || $# == 3 ) ]] || exit 2
 root=$(realpath "$1")
 [[ $root == /tmp/aurora-offline-*/roundtrip/root && "$root" == "$TMPDIR/roundtrip/root" ]] || exit 2
@@ -37,13 +50,13 @@ boot_guest() {
     mmd -i "$name-esp.img" ::/EFI ::/EFI/BOOT
     mcopy -i "$name-esp.img" "$image" ::/EFI/BOOT/BOOTAA64.EFI
     timeout --kill-after=5s "$duration" qemu-system-aarch64 \
-        -machine virt,acpi=off,gic-version=3 -cpu host -accel kvm -smp 2 -m 1536 \
+        -machine virt,acpi=off,gic-version=3 "${cpu[@]}" -smp 2 -m 1536 \
         -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
         -drive if=pflash,unit=0,format=raw,readonly=on,file="$fw" \
         -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile="$name.json" \
         -drive if=none,id=esp,format=raw,snapshot=on,file="$name-esp.img" \
         -device virtio-blk-pci,drive=esp,bootindex=1 "${disks[@]}" > "$name.log" 2>&1 || rc=$?
-    tail -c 1250 "$name.log"
+    tail -c 2500 "$name.log"
     if [[ $name == owner ]]; then
         [[ $rc == 0 ]]
         grep -Fq "PASS EFI guest owner $release" "$name.log"
@@ -65,10 +78,10 @@ boot_guest() {
     fi
 }
 release=$2
-boot_guest "$root/boot/efi/EFI/BOOT/BOOTAA64.EFI" owner 100s
+boot_guest "$root/boot/efi/EFI/BOOT/BOOTAA64.EFI" owner "$boot_timeout"
 if [[ -f system.hash ]]; then
-    boot_guest "$root/boot/efi/EFI/BOOT/BOOTAA64.EFI" interrupted 100s
+    boot_guest "$root/boot/efi/EFI/BOOT/BOOTAA64.EFI" interrupted "$boot_timeout"
     echo 'PASS signed UKI verified the complete filesystem and refused the interrupted copy'
 fi
-boot_guest "$root/stranger.efi" stranger 20s
+boot_guest "$root/stranger.efi" stranger "$refusal_timeout"
 echo 'PASS enforcing UEFI guest accepted the owner UKI and refused the other signer'

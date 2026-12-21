@@ -20,6 +20,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import efi_guest
+
 PLATFORM = Path(__file__).resolve().parents[2]
 SOURCES = PLATFORM.parent
 sys.path.insert(0, str(SOURCES / 'fedora-aurora/packages/update-aura'))
@@ -48,35 +51,7 @@ def prepare(work, fixtures, release, packages, kernel, guest, verity, modules_ro
         shutil.copy2(packages / 'usr/bin/aurora-secboot', runner / 'secboot')
         shutil.copy2(packages / 'etc/aurora/secboot.conf', runner / 'secboot')
 
-    initrd = work / 'test.initrd'
-    if guest:
-        payload = work / 'guest-initrd'
-        for name in ('dev', 'proc', 'sys', 'run', 'etc', 'tmp', 'usr/lib', 'usr/lib64', 'usr/bin', 'usr/sbin'):
-            (payload / name).mkdir(parents=True)
-        for name in ('bin', 'sbin', 'lib', 'lib64'):
-            (payload / name).symlink_to('usr/' + name)
-        (payload / 'etc/mtab').symlink_to('/proc/self/mounts')
-        subprocess.run(['/usr/lib/dracut/dracut-install', '-D', payload, '-l', '-a',
-                        'bash', 'mount', 'grep', 'od', 'uname', 'systemctl'], check=True)
-        shutil.copyfile(Path(__file__).with_name('efi-guest-init'), payload / 'init')
-        (payload / 'init').chmod(0o755)
-        if verity:
-            helper = Path(__file__).with_name('make-verified-root.sh')
-            subprocess.run(['bash', helper, payload, verity, release, modules_root], check=True)
-        files = subprocess.check_output(['find', '.', '-print0'], cwd=payload)
-        with initrd.open('wb') as out:
-            subprocess.run(['cpio', '--null', '-o', '--format=newc'], input=files,
-                           cwd=payload, stdout=out, check=True)
-    else:
-        with initrd.open('wb') as out:
-            subprocess.run(['cpio', '-o', '--format=newc'], input=b'', stdout=out, check=True)
-    command = [runner / 'tests/secboot-roundtrip', kernel, initrd, release, work / 'roundtrip']
-    if guest:
-        command.append('--efi-guest')
-    if verity:
-        command.append((work / 'system.hash').read_text().strip())
-    subprocess.run(command, check=True)
-    root = work / 'roundtrip/root'
+    root = efi_guest.roundtrip(runner, work, release, kernel, guest, verity, modules_root)
     if packages:
         fixtures.mkdir()
         shutil.copytree(packages / 'usr/share/aura', root / 'usr/share/aura')
@@ -316,7 +291,7 @@ def main():
     parser.add_argument('--release', help='kernel release matching --kernel')
     parser.add_argument('--efi-guest', action='store_true', help='also boot the UKI in isolated EDK II')
     parser.add_argument('--veritysetup', type=Path, help='also test a separate verified root in the EFI guest')
-    parser.add_argument('--firmware-tools', type=Path, help='optional extracted python3-virt-firmware RPM root')
+    efi_guest.add_options(parser)
     parser.add_argument('--dtb', type=Path)
     parser.add_argument('--rust-library', type=Path, help='host library from test-aura-verifier.sh')
     args = parser.parse_args()
@@ -324,6 +299,8 @@ def main():
         parser.error('run the test as a regular user')
     if bool(args.fixtures) == bool(args.packages):
         parser.error('use a fixture directory or --packages')
+    if args.accelerator and not args.efi_guest:
+        parser.error('--tcg and --kvm require --efi-guest')
     if args.efi_guest and not args.packages:
         parser.error('--efi-guest requires --packages')
     if args.veritysetup and not args.efi_guest:
@@ -371,10 +348,7 @@ def main():
         try:
             exercise(case, root, fixtures, release, args.dtb, args.rust_library, packages, cli, args.post_commit)
             if args.efi_guest:
-                command = ['bash', Path(__file__).with_name('test-efi-guest.sh'), root, release]
-                if args.firmware_tools:
-                    command.append(args.firmware_tools.resolve())
-                subprocess.run(command, check=True)
+                efi_guest.boot(root, release, args.firmware_tools, args.accelerator or 'kvm')
         finally:
             case.doCleanups()
 

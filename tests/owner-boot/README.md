@@ -1,8 +1,10 @@
 # Offline owner boot checks on Fedora ARM64
 
-Run these opt-in tests as a regular user. They use an extracted set of five
-Aurora packages, a temporary tree under `/tmp` and disposable keys. They do
-not install software, use the live ESP or modify firmware settings on the host.
+Run these opt-in tests as a regular user. The integrated checks use five
+extracted Aurora packages. The standalone guest needs only this Platform
+checkout and the Fedora test dependencies listed below. Both use temporary
+files under `/tmp` and disposable keys. They leave the live ESP, installed
+packages and host firmware settings unchanged.
 Only use trusted source trees, packages and kernels. The tests run their code.
 
 ## Inputs
@@ -43,9 +45,31 @@ trial, checks the resulting rotated images, receipt and committed attempt,
 and confirms that simulated advisory evidence blocks the check. The original
 0.1.13-23 package lacks this command. The test never accesses a physical SEP.
 
+## Standalone EFI and verified root guest
+
+Run the following from the Platform checkout on Fedora AArch64. This
+uses the local `aurora-secboot`, the installed public kernel image and
+matching modules. It runs three boots with temporary UEFI variables and
+a disposable dm-verity root. QEMU uses software emulation by default.
+Pass `--kvm` to request hardware acceleration on a compatible host.
+
+```sh
+/usr/bin/python3 -B tests/owner-boot/verify-efi-guest.py
+```
+
+The guest and verified root dependencies below apply. Use
+`--modules-root DIR --release VERSION` to test a verified, extracted kernel
+and module tree. The standalone test selects the kernel under
+`DIR/usr/lib/modules/VERSION/vmlinuz`. The `--firmware-tools` and
+`--veritysetup` options also accept privately extracted dependencies.
+The standalone test starts at EDK II and skips the package, Stage 2
+and trial checks.
+
 ## Optional guest boot
 
-The guest test needs KVM on ARM64, QEMU with the UEFI variable service,
+The integrated `verify-boot-offline.py --efi-guest` path defaults to KVM,
+also selectable with `--kvm`. Pass `--tcg` for software emulation without
+KVM. Both modes need QEMU with the UEFI variable service,
 Fedora EDK II qemuvars firmware, python3-virt-firmware, mtools, dosfstools
 and dracut-install. If python3-virt-firmware was extracted privately, add
 `--firmware-tools` with that RPM's extraction directory. The test kernel
@@ -74,7 +98,7 @@ Recovery, Secure Enclave unlock or hardware rollback works on any Mac.
 The optional root test adds a separate read-only filesystem to the guest.
 It needs the running Fedora AArch64 kernel's signed virtio-pci, dm-verity
 and dependent modules, ext4 support, mkfs.ext4, veritysetup, dmsetup and
-switch_root. Run on an AArch64 KVM host. Use a trusted veritysetup binary.
+switch_root. Use a trusted veritysetup binary.
 The example uses the installed command. An absolute path to a separately
 extracted RPM binary works as well.
 
