@@ -5,7 +5,9 @@ set -euo pipefail
 umask 077
 export LC_ALL=C PATH=/usr/bin:/usr/sbin:/bin
 [[ $EUID -ne 0 ]]
-[[ $# -eq 4 || $# -eq 5 ]] || { echo "usage: seal FIXTURE MODULES VERITYSETUP VIRT_FIRMWARE_ROOT [SEALED_A]" >&2; exit 2; }
+mode=direct
+if [[ ${1:-} == --dracut ]]; then mode=dracut; shift; fi
+[[ $# -eq 4 || ( $mode == direct && $# -eq 5 ) ]] || { echo "usage: seal [--dracut] FIXTURE MODULES VERITYSETUP VIRT_FIRMWARE_ROOT [SEALED_A]" >&2; exit 2; }
 base=$(dirname "$(realpath "$0")")
 platform=$(realpath "$base/../../..")
 source_dir=$(realpath -e "$1")
@@ -23,36 +25,40 @@ work=$(mktemp -d "$PWD"/sealed.XXXXXXXX)
 echo "$work"
 cd "$work"
 export HOME=$work TMPDIR=$work
-mkdir -p initrd/{dev,proc,sys,run,etc,tmp,usr/{bin,lib,lib64},sysroot}
-ln -s bin initrd/usr/sbin
-for path in bin sbin lib lib64; do ln -s "usr/$path" "initrd/$path"; done
-ln -s /proc/self/mounts initrd/etc/mtab
-install -m755 "$base/init" initrd/init
-install_tool=/usr/lib/dracut/dracut-install
-"$install_tool" -D "$work/initrd" -l -a date bash mount umount grep systemctl uname od dmsetup modprobe dd switch_root blkid cryptsetup
-"$install_tool" -D "$work/initrd" --kerneldir "$modules" -m virtio_pci dm_verity dm_crypt virtio_gpu
-cp "$modules"/modules.{order,builtin,builtin.modinfo} "initrd/usr/lib/modules/$release/"
-depmod -b initrd "$release"
-cp "$source_dir"/state.uuid initrd/etc/
-date +%s >initrd/etc/guest-epoch
-cp --reflink=auto "$source_dir"/{state.img,key.img,system.ext4} .
+cp --reflink=auto "$source_dir"/{state.img,key.img,system.ext4,state.uuid} .
 [[ $(stat -c %s system.ext4) == 12884901888 ]]
-[[ $(cryptsetup luksUUID state.img) == "$(<initrd/etc/state.uuid)" ]]
+[[ $(cryptsetup luksUUID state.img) == "$(<state.uuid)" ]]
 e2fsck -fn system.ext4
-options=(--no-superblock --hash=sha256 --salt=- --data-block-size=4096 --hash-block-size=4096 --root-hash-file=A.hash)
-"$verity" format "${options[@]}" system.ext4 A.tree
-"$verity" verify "${options[@]}" system.ext4 A.tree
-printf 'A %s\n' "$(<A.hash)" >initrd/etc/roots
-if [[ $# -eq 5 ]]; then
-    cmp "$prior/initrd/etc/state.uuid" initrd/etc/state.uuid
-    cmp "$prior/key.img" key.img
-    [[ $(wc -l <"$prior/initrd/etc/roots") == 1 ]]
-    grep -Eq '^A [a-f0-9]{64}$' "$prior/initrd/etc/roots"
-    cmp "$prior/release" <(printf '%s\n' "$release")
-    cp --reflink=auto "$prior/system.ext4" previous.ext4
-    cp --reflink=auto "$prior/A.tree" previous.tree
-    printf 'B %s\n' "$(<A.hash)" >initrd/etc/roots
-    cat "$prior/initrd/etc/roots" >>initrd/etc/roots
+if [[ $mode == dracut ]]; then
+    "$base/seal-dracut" "$modules" "$verity"
+else
+    mkdir -p initrd/{dev,proc,sys,run,etc,tmp,usr/{bin,lib,lib64},sysroot}
+    ln -s bin initrd/usr/sbin
+    for path in bin sbin lib lib64; do ln -s "usr/$path" "initrd/$path"; done
+    ln -s /proc/self/mounts initrd/etc/mtab
+    install -m755 "$base/init" initrd/init
+    install_tool=/usr/lib/dracut/dracut-install
+    "$install_tool" -D "$work/initrd" -l -a date bash mount umount grep systemctl uname od dmsetup modprobe dd switch_root blkid cryptsetup
+    "$install_tool" -D "$work/initrd" --kerneldir "$modules" -m virtio_pci dm_verity dm_crypt virtio_gpu
+    cp "$modules"/modules.{order,builtin,builtin.modinfo} "initrd/usr/lib/modules/$release/"
+    depmod -b initrd "$release"
+    cp state.uuid initrd/etc/
+    date +%s >initrd/etc/guest-epoch
+    options=(--no-superblock --hash=sha256 --salt=- --data-block-size=4096 --hash-block-size=4096 --root-hash-file=A.hash)
+    "$verity" format "${options[@]}" system.ext4 A.tree
+    "$verity" verify "${options[@]}" system.ext4 A.tree
+    printf 'A %s\n' "$(<A.hash)" >initrd/etc/roots
+    if [[ $# -eq 5 ]]; then
+        cmp "$prior/initrd/etc/state.uuid" initrd/etc/state.uuid
+        cmp "$prior/key.img" key.img
+        [[ $(wc -l <"$prior/initrd/etc/roots") == 1 ]]
+        grep -Eq '^A [a-f0-9]{64}$' "$prior/initrd/etc/roots"
+        cmp "$prior/release" <(printf '%s\n' "$release")
+        cp --reflink=auto "$prior/system.ext4" previous.ext4
+        cp --reflink=auto "$prior/A.tree" previous.tree
+        printf 'B %s\n' "$(<A.hash)" >initrd/etc/roots
+        cat "$prior/initrd/etc/roots" >>initrd/etc/roots
+    fi
 fi
 printf '%s\n' "$release" >release
 root=$work/build
@@ -62,7 +68,11 @@ sed 's/^KEY_OWNER=aurora/KEY_OWNER=owner/' "$platform/secboot/secboot.conf" >"$r
 cp /usr/lib/os-release "$root/etc/os-release"
 cp "$stub" "$root$stub"
 cp "$modules/vmlinuz" "$root/usr/lib/modules/$release/vmlinuz"
-echo 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 systemd.show_status=no systemd.getty_auto=no ro enforcing=1' >"$root/etc/kernel/cmdline"
+if [[ $mode == dracut ]]; then
+    cp cmdline "$root/etc/kernel/cmdline"
+else
+    echo 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 systemd.show_status=no systemd.getty_auto=no ro enforcing=1' >"$root/etc/kernel/cmdline"
+fi
 cli=("$platform/secboot/aurora-secboot" --root "$root")
 "${cli[@]}" keys create
 keys=$root/var/lib/aurora/secboot/keys
@@ -72,7 +82,7 @@ PYTHONPATH=$firmware/usr/lib/$version/site-packages "$firmware/usr/bin/virt-fw-v
  --add-db "$owner" "$keys/db.crt" --secure-boot --output-json vars.json
 mkfs.fat -C -F 32 esp.img 131072
 mmd -i esp.img ::/EFI ::/EFI/BOOT
-(cd initrd && find . -print0 | cpio --null -o -H newc --owner=0:0) >"$root/boot/initramfs-$release.img"
+(cd initrd && find . -print0 | cpio --null -o -H newc --owner=0:0 | gzip -1) >"$root/boot/initramfs-$release.img"
 "${cli[@]}" uki build "$release" --output /direct.efi
 sbverify --cert "$keys/db.crt" "$root/direct.efi"
 mcopy -i esp.img "$root/direct.efi" ::/EFI/BOOT/BOOTAA64.EFI

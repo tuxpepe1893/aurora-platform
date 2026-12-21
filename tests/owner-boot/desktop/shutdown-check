@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Sourced after dracut's dm-shutdown hook in the disposable desktop.
+# Dracut retries unsuccessful hooks, so only report the final state.
+if [ -d /sys/block ] && [ ! -e /sys/block/dm-0 ] && [ ! -e /sys/block/dm-1 ] &&
+    ! grep -q ' /oldroot' /proc/self/mountinfo; then
+    printf '\nDESKTOP-DETACHED\n' >/dev/console
+else
+    return 1
+fi

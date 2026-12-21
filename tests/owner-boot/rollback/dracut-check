@@ -14,6 +14,13 @@ sb=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2
 read -r slot hash left right </etc/expected-root
 [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
 grep -qw "roothash=$hash" /proc/cmdline
+sectors=98304
+if [[ -f /etc/guest-desktop ]]; then
+    [[ $(< /proc/sys/kernel/osrelease) == "$(< /etc/guest-desktop)" ]]
+    grep -qw enforcing=1 /proc/cmdline
+    sectors=25165824
+fi
+blocks=$((sectors / 8))
 data=/dev/disk/by-partuuid/$left
 tree=/dev/disk/by-partuuid/$right
 [[ -b $data && -b $tree ]]
@@ -43,12 +50,12 @@ fi
 [[ -b /dev/mapper/root && ! -e /sysroot/etc/slot ]]
 grep -qx root /sys/block/dm-0/dm/name
 grep -qx 1 /sys/block/dm-0/ro
-grep -qx 98304 /sys/block/dm-0/size
+grep -qx "$sectors" /sys/block/dm-0/size
 data=$(readlink -f "$data")
 tree=$(readlink -f "$tree")
 datadev=$(< "/sys/class/block/${data##*/}/dev")
 treedev=$(< "/sys/class/block/${tree##*/}/dev")
-dmsetup table root | grep -Eq "^0 98304 verity 1 $datadev $treedev 4096 4096 12288 1 sha256 $hash "
+dmsetup table root | grep -Eq "^0 $sectors verity 1 $datadev $treedev 4096 4096 $blocks 1 sha256 $hash "
 dmsetup status root | grep -Eq 'verity V'
 printf '%s\n' "$slot" >/run/checked-root
 printf '\nDRACUT verified %s\n' "$slot"

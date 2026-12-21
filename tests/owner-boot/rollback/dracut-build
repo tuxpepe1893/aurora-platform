@@ -3,13 +3,29 @@
 # Caller supplies a fresh mount namespace, /test and an empty /out.
 set -euo pipefail
 umask 022
+# The desktop harness binds an extracted module tree for its chosen kernel.
+drivers=(virtio_pci dm_verity dm_crypt)
+if [[ $# == 0 ]]; then
+    release=$(uname -r)
+    modules=/usr/lib/modules/$release
+elif [[ $# == 2 && $1 == --desktop && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9+._-]*$ ]]; then
+    release=$2
+    modules=/modules/$release
+    drivers+=(virtio_gpu virtio_rng usbhid)
+else
+    exit 2
+fi
+test -s "$modules/modules.dep.bin"
 cd /tmp
 mkdir -p /etc/dracut.conf.d /var/tmp
 echo 'root:x:0:0:root:/root:/bin/bash' >/etc/passwd
 echo 'root:x:0:' >/etc/group
-dracut --no-hostonly --no-hostonly-cmdline --no-kernel --no-compress \
+# Let systemd load the verified system policy on switch-root. Loading it
+# in the temporary root prevents the remaining initrd tasks from running.
+# The VM also has no Apple firmware volume to populate.
+dracut --omit "selinux aurora-firmware kernel-modules-aurora" --no-hostonly --no-hostonly-cmdline --no-kernel --no-compress \
     --conf /dev/null --confdir /etc/dracut.conf.d \
-    --modules 'systemd systemd-initrd systemd-veritysetup systemd-modules-load dracut-systemd base initqueue rootfs-block' \
+    --modules "systemd systemd-initrd systemd-veritysetup systemd-modules-load dracut-systemd base initqueue rootfs-block " \
     --install 'bash dmsetup grep od readlink cat cryptsetup blkid' /tmp/base.img
 cd /out
 lsinitrd --unpack /tmp/base.img
@@ -17,13 +33,23 @@ test -x usr/lib/systemd/system-generators/systemd-veritysetup-generator
 test -x usr/lib/systemd/systemd-veritysetup
 test ! -e etc/aurora/image-layout
 /usr/lib/dracut/dracut-install -D "$PWD" -l /tools/veritysetup /usr/bin/veritysetup
-release=$(uname -r)
-modules=/usr/lib/modules/$release
-/usr/lib/dracut/dracut-install -D "$PWD" --kerneldir "$modules" -m virtio_pci dm_verity dm_crypt
+/usr/lib/dracut/dracut-install -D "$PWD" --kerneldir "$modules" -m "${drivers[@]}"
+# dracut-install preserves the directory supplied to --kerneldir.
+if [[ ${1:-} == --desktop ]]; then
+    mkdir -p usr/lib/modules
+    mv "modules/$release" usr/lib/modules/
+    rmdir modules
+fi
 cp "$modules"/modules.{order,builtin,builtin.modinfo} "usr/lib/modules/$release/"
 depmod -b "$PWD" "$release"
 mkdir -p etc/modules-load.d usr/libexec
-printf 'virtio_pci\ndm_verity\ndm_crypt\n' >etc/modules-load.d/guest.conf
+printf '%s\n' "${drivers[@]}" >etc/modules-load.d/guest.conf
+if [[ ${1:-} == --desktop ]]; then
+    printf '%s\n' "$release" >etc/guest-desktop
+    # The virtual ARM machine can start at the Unix epoch without an RTC.
+    /usr/lib/dracut/dracut-install -D "$PWD" -l -a date
+    date +%s >etc/guest-epoch
+fi
 install -m755 /test/dracut-check usr/libexec/verify-guest
 units=usr/lib/systemd/system
 mkdir -p "$units/sysroot.mount.d" "$units/systemd-veritysetup@root.service.d"

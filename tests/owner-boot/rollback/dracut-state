@@ -10,6 +10,14 @@ slot=$(< /run/checked-root)
 [[ $slot == "$(< /sysroot/etc/slot)" ]]
 dev=$(< /sys/block/dm-0/dev)
 grep -Eq "^[0-9]+ [0-9]+ $dev / /sysroot ro[, ].* - ext4 " /proc/self/mountinfo
+uuid_file=/sysroot/etc/state.uuid
+options=rw,nosuid,nodev,noexec
+if [[ -f /etc/guest-desktop ]]; then
+    # The desktop fixture binds the UUID in the signed initramfs. Its
+    # /var includes /home, where the session can run user applications.
+    uuid_file=/etc/state.uuid
+    options=rw,nosuid,nodev
+fi
 case "$1" in
     unlock)
         [[ $(< /sys/block/vdc/serial) == persistent && $(< /sys/block/vdc/ro) == 0 ]]
@@ -17,18 +25,27 @@ case "$1" in
         [[ $(< /sys/block/vdd/size) == 1 ]]
         uuid=$(blkid -s UUID -o value /dev/vdc)
         [[ -n $uuid && $(blkid -s TYPE -o value /dev/vdc) == crypto_LUKS ]]
-        if [[ $uuid != "$(< /sysroot/etc/state.uuid)" ]]; then
+        if [[ $uuid != "$(< "$uuid_file")" ]]; then
             printf '\nDRACUT refused %s state-uuid\n' "$slot"
             exit 1
         fi
         printf '\nDRACUT opening %s state\n' "$slot"
+        if [[ -f /etc/guest-desktop ]]; then
+            epoch=$(< /etc/guest-epoch)
+            if (( $(date +%s) < epoch )); then date -u -s "@$epoch"; fi
+        fi
         cryptsetup open --type luks2 --key-file /dev/vdd /dev/vdc persistent
         ;;
     mounted)
         grep -qx persistent /sys/block/dm-1/dm/name
         grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
         dev=$(< /sys/block/dm-1/dev)
-        grep -Eq "^[0-9]+ [0-9]+ $dev / /sysroot/var rw,nosuid,nodev,noexec[, ]" /proc/self/mountinfo
+        grep -Eq "^[0-9]+ [0-9]+ $dev / /sysroot/var ${options}[, ]" /proc/self/mountinfo
+        if [[ -f /etc/guest-desktop ]]; then
+            # Ask dracut-shutdown to restore the archive from the verified root.
+            [[ -s /sysroot/boot/initramfs-$(< /etc/guest-desktop).img ]]
+            : >/run/initramfs/.need_shutdown
+        fi
         printf '%s\n' "$slot" >/run/checked-state
         printf '\nDRACUT mounted %s luks2\n' "$slot"
         ;;

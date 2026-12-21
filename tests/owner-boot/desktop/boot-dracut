@@ -1,0 +1,75 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Boot a signed desktop, reject a damaged copy, then verify persistence.
+set -euo pipefail
+umask 077
+export LC_ALL=C PATH=/usr/bin:/usr/sbin:/bin
+[[ $EUID -ne 0 && $# == 1 && -d $1 && ! -L $1 ]]
+cd -- "$1"
+for file in esp.img vars.json system.gpt state.img key.img release; do
+    [[ -f $file && ! -L $file && -s $file ]]
+done
+release=$(<release)
+[[ $release =~ ^[a-zA-Z0-9+._-]+$ ]]
+[[ $(stat -c %s system.gpt) == $((12418 * 1024 * 1024)) ]]
+[[ $(stat -c %s key.img) == 512 ]]
+fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
+run=$(mktemp -d desktop.XXXXXXXX)
+echo "$run"
+# Each run starts with a fresh copy of the prepared encrypted volume.
+cp --reflink=auto state.img "$run/state.img"
+cp --reflink=auto system.gpt "$run/damaged.gpt"
+# Damage only the last block in the data partition of the disposable copy.
+dd if=/dev/urandom of="$run/damaged.gpt" bs=4096 count=1 seek=$((256+3145728-1)) conv=notrunc status=none
+
+boot_one() {
+    local name=$1 disk=$2 expected=$3 log before
+    log=$run/$name.log
+    if [[ $expected == refused ]]; then before=$(sha256sum "$run/state.img"); fi
+    cp vars.json "$run/$name.vars"
+    echo "Boot $name"
+    timeout -k 10s 540s nice -n 10 qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        -cpu host -accel kvm -smp 3 -m 2560 -no-user-config -nodefaults -no-reboot \
+        -display none -nic none -serial stdio -monitor none -device virtio-gpu-pci \
+        -device qemu-xhci -device usb-kbd -device usb-tablet \
+        -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
+        -device virtio-rng-pci -device "uefi-vars-sysbus,jsonfile=$run/$name.vars" \
+        -drive if=none,id=esp,format=raw,readonly=on,file=esp.img \
+        -device virtio-blk-pci,drive=esp,serial=guest-esp,bootindex=1 \
+        -drive "if=none,id=system,format=raw,readonly=on,file=$disk" \
+        -device virtio-blk-pci,drive=system,serial=verified-root \
+        -drive "if=none,id=data,format=raw,file=$run/state.img" \
+        -device virtio-blk-pci,drive=data,serial=persistent \
+        -drive if=none,id=guestkey,format=raw,readonly=on,file=key.img \
+        -device virtio-blk-pci,drive=guestkey,serial=test-key >"$log" 2>&1 ||
+        { tail -c 1800 "$log"; return 1; }
+    tr -d '\r' <"$log" | grep -aE '^(DRACUT |DESKTOP-)' >"$run/$name.result" || true
+    cat "$run/$name.result"
+    if grep -aEq 'Failed unmounting|Kernel panic|terminating on signal|Unable to finalize remaining DM|Failed at step CONFIGURATION_DIRECTORY' "$log"; then return 1; fi
+    grep -aFq "reboot: Power down" "$log"
+    if [[ $expected == refused ]]; then
+        [[ $(sha256sum "$run/state.img") == "$before" ]]
+        if grep -aEq 'Switching root|DRACUT opening|DRACUT mounted|DESKTOP-' "$log"; then return 1; fi
+        diff -u <(printf 'DRACUT generated A secure-boot=1\nDRACUT refused A integrity\n') "$run/$name.result"
+        echo 'PASS state unchanged'
+    else
+        diff -u - "$run/$name.result" <<RESULT
+DRACUT generated A secure-boot=1
+DRACUT verified A
+DRACUT opening A state
+DRACUT mounted A luks2
+DESKTOP-CHECK
+DESKTOP-ROOT-AND-STATE
+DESKTOP-SELINUX-ENFORCING
+DESKTOP-$expected
+DESKTOP-PASS
+DESKTOP-EXIT 0
+DESKTOP-DETACHED
+RESULT
+        grep -aFxq "$release" <(tr -d '\r' <"$log")
+    fi
+}
+boot_one first system.gpt FIRST
+boot_one damaged "$run/damaged.gpt" refused
+boot_one restored system.gpt RESTORED
+echo 'PASS dracut desktop'

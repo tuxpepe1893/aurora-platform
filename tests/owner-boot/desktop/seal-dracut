@@ -1,0 +1,51 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Called by seal in its private output directory. Build the initrd without
+# exposing the host's devices, /boot, /etc configuration or key material.
+set -euo pipefail
+[[ $EUID != 0 && $# == 2 && $PWD == "$TMPDIR" && $PWD == */sealed.???????? ]]
+modules=$1
+release=${modules##*/}
+verity=$2
+here=$(dirname "$(realpath "$0")")/../rollback
+[[ -f system.ext4 && ! -L system.ext4 && $(stat -c %s system.ext4) == 12884901888 ]]
+mkdir initrd
+bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin \
+    --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /sys --tmpfs /tmp --tmpfs /var --tmpfs /etc \
+    --ro-bind "$verity" /tools/veritysetup --ro-bind /etc/os-release /etc/os-release \
+    --ro-bind "$here" /test --ro-bind "$modules" "/modules/$release" --bind "$PWD/initrd" /out \
+    --clearenv --setenv PATH /usr/bin:/usr/sbin:/bin:/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+    /bin/bash /test/dracut-build --desktop "$release"
+cp state.uuid initrd/etc/
+# systemd-veritysetup expects the standard on-disk superblock.
+"$verity" format --hash=sha256 --data-block-size=4096 --hash-block-size=4096 --root-hash-file=A.hash system.ext4 A.tree
+hash=$(<A.hash)
+[[ $hash =~ ^[a-f0-9]{64}$ && $(stat -c %s A.tree) -lt 134217728 ]]
+"$verity" verify system.ext4 A.tree "$hash"
+left=${hash:0:8}-${hash:8:4}-${hash:12:4}-${hash:16:4}-${hash:20:12}
+right=${hash:32:8}-${hash:40:4}-${hash:44:4}-${hash:48:4}-${hash:52:12}
+printf 'A %s %s %s\n' "$hash" "$left" "$right" >initrd/etc/expected-root
+# Leave one MiB before the data and after the 128 MiB tree partition.
+( set -C; : >system.gpt )
+truncate -s 12418M system.gpt
+sfdisk --quiet --no-reread --no-tell-kernel system.gpt <<LAYOUT
+label: gpt
+start=2048, size=25165824, type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, uuid=$left
+start=25167872, size=262144, type=DF3300CE-D69F-4C92-978C-9BFB0F38D820, uuid=$right
+LAYOUT
+# Keep the 12 GiB data extent shared on filesystems supporting reflinks.
+python3 -ISB - <<'PY'
+import os
+with open("system.ext4", "rb") as src, open("system.gpt", "r+b") as dst:
+    dst.seek(1 << 20)
+    remaining = os.fstat(src.fileno()).st_size
+    while remaining:
+        count = os.copy_file_range(src.fileno(), dst.fileno(), min(remaining, 1 << 30))
+        if count <= 0:
+            raise IOError("short desktop image")
+        remaining -= count
+PY
+dd if=A.tree of=system.gpt bs=1M seek=12289 conv=notrunc status=none
+printf 'console=ttyAMA0 loglevel=3 aurora_efi_guest=1 aurora_dracut_guest=1 enforcing=1 systemd.log_target=console systemd.log_level=warning systemd.show_status=no systemd.getty_auto=no root=/dev/mapper/root ro roothash=%s rootfstype=ext4 rootflags=noload rd.timeout=60\n' "$hash" >cmdline

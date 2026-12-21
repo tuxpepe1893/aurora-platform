@@ -1,0 +1,29 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Create a shutdown archive for inclusion in the disposable verified root.
+set -euo pipefail
+umask 077
+[[ $EUID != 0 && $# == 0 ]]
+here=$(dirname "$(realpath "$0")")
+out=$(mktemp -d "$PWD/shutdown.XXXXXXXX")
+echo "$out"
+bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin \
+    --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /sys --tmpfs /tmp --tmpfs /var --tmpfs /etc \
+    --ro-bind /etc/os-release /etc/os-release --ro-bind "$here/shutdown-check" /check \
+    --bind "$out" /out --clearenv --setenv PATH /usr/bin:/usr/sbin:/bin:/sbin \
+    --setenv HOME /tmp --setenv LANG C.UTF-8 /bin/bash -eu -c '
+    cd /tmp
+    mkdir -p /etc/dracut.conf.d /var/tmp
+    echo "root:x:0:0:root:/root:/bin/bash" >/etc/passwd
+    echo "root:x:0:" >/etc/group
+    dracut --no-hostonly --no-hostonly-cmdline --no-kernel --gzip \
+        --conf /dev/null --confdir /etc/dracut.conf.d \
+        --omit "aurora-firmware kernel-modules-aurora" --modules "base shutdown dm" \
+        --install "grep" --include /check /var/lib/dracut/hooks/shutdown/99-desktop-check.sh \
+        /out/shutdown.img
+    '
+lsinitrd -m "$out/shutdown.img" >"$out/modules"
+grep -qx dm "$out/modules"
+grep -qx shutdown "$out/modules"
