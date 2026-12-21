@@ -124,7 +124,40 @@ def check_runtime_verifier(library, public, image, body, offset):
     print('Production Rust verifier checked both records, changed bytes and rollback floors')
 
 
-def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, cli):
+def post_commit_checks(case, wrapper, root, output):
+    """Use the actual Fedora receipt, ledger and rotated pair. Simulate only the live system evidence."""
+    shutil.copytree(case.ctxr.parent, root / 'boot/efi/m1n1', dirs_exist_ok=True)
+    shutil.copytree(case.root / 'proc', root / 'proc', dirs_exist_ok=True)
+    attempt = case.attempt(output)
+    (root / 'var/lib/aurora-stage2/attempts').mkdir(parents=True)
+    shutil.copy2(attempt, root / 'var/lib/aurora-stage2/attempts')
+    uuid = (root / 'proc/device-tree/chosen/aurora,efi-system-partition').read_text().rstrip('\0')
+    link = root / 'dev/disk/by-partuuid' / uuid
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.touch()
+    (root / 'proc/self').mkdir(exist_ok=True)
+    (root / 'proc/self/mountinfo').write_text(f'1 2 3:4 / /boot/efi rw - vfat /dev/disk/by-partuuid/{uuid} rw\n')
+    efi = root / 'sys/firmware/efi/efivars'
+    efi.mkdir(parents=True)
+    for var, value in (('SecureBoot', 1), ('SetupMode', 0)):
+        (efi / f'{var}-8be4df61-93ca-11d2-aa0d-00e098032b8c').write_bytes(bytes(4) + bytes([value]))
+    security = root / 'sys/kernel/security'
+    security.mkdir(parents=True)
+    (security / 'lockdown').write_text('none [integrity] confidentiality\n')
+    chain = root / 'sys/firmware/aurora/boot_security'
+    chain.mkdir(parents=True)
+    (chain / 'state').write_text('verified\n')
+    for advisory, code in ((1, 1), (0, 0)):
+        (chain / 'advisory').write_text(f'{advisory}\n')
+        check = subprocess.run([wrapper, 'stage2', 'preflight', '--json'], capture_output=True, text=True)
+        assert check.returncode == code, check.stdout + check.stderr
+        report = json.loads(check.stdout)
+        assert report['committed'] and report['sep_chain_eligible'] == (advisory == 0)
+        assert all(report[role]['payloads_enforced'] for role in ('active', 'fallback'))
+    print('Post-commit preflight verified the rotated pair and rejected simulated advisory SEP evidence.')
+
+
+def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, cli, post_commit):
     wrapper = case.signer(f'import os, sys\nos.execv({cli!r}, [{cli!r}, "--root", {str(root)!r}, *sys.argv[1:]])\n')
     case.ctxr_setup()  # Fake partition, pin capability, mocked ESP and device probes.
     case.put('/proc/device-tree/compatible', b'apple,j715\0apple,t8132\0apple,arm-platform\0')
@@ -208,13 +241,18 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
         raise AssertionError('mismatched UKI accepted')
     shutil.copyfile(uki, loader)
     case.put('/esp/EFI/BOOT/BOOTAA64.EFI', loader.read_bytes())
+    previous = case.ctxr.read_bytes()
+    if post_commit:
+        previous = update.sign(payload + b'chosen.offline-test=previous\n')
+        case.ctxr.write_bytes(previous)
+        (stage1 / 'sha256').write_bytes(hashlib.sha256(bootchain.loaded_body(previous)).digest())
     case.apply()
     assert case.marker.read_bytes() == b'armed\nm1n1/boot-ctxr.bin.next\n'
     assert case.candidate.read_bytes() == output
     receipt = json.loads(case.candidate.with_suffix('.next.json').read_text())
     assert receipt['sha256'] == hashlib.sha256(output).hexdigest()
     assert receipt['dtb_offset'] == offset + 4096
-    assert case.ctxr.read_bytes() == b'GOOD-CTXR'
+    assert case.ctxr.read_bytes() == previous
     case.marker.write_bytes(b'spent\nm1n1/boot-ctxr.bin.next\n')
     (chosen / 'aurora,trial').write_bytes(b'm1n1/boot-ctxr.bin.next\0')
     case.put('/proc/sys/kernel/osrelease', release.encode() + b'\n')
@@ -248,7 +286,7 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
     fields(summary, state='verified')
     case.commit()
     assert case.ctxr.read_bytes() == output
-    assert case.ctxr.with_suffix('.bin.prev').read_bytes() == b'GOOD-CTXR'
+    assert case.ctxr.with_suffix('.bin.prev').read_bytes() == previous
     assert case.target.read_bytes() == b'GOOD-STAGE2'
     assert not case.marker.exists()
     print('Simulated CTXR commit preserved the fallback and refused incomplete measurements')
@@ -264,6 +302,8 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
         assert check.returncode == 0, check.stderr
         assert (root / 'boot/efi/aurora/stage1/stage1-enforce.macho').is_file()
     print('Both simulated audit and enforce preflights built a disposable Stage 1. No enrolment.')
+    if post_commit:
+        post_commit_checks(case, wrapper, root, output)
 
 
 def main():
@@ -271,6 +311,7 @@ def main():
     parser.add_argument('fixtures', type=Path, nargs='?')
     parser.add_argument('--packages', type=Path, help='private, extracted root of the five owner RPMs')
     parser.add_argument('--kernel', type=Path, help='arm64 kernel image, requires --release')
+    parser.add_argument('--post-commit', action='store_true', help='also test stage2 preflight with a signed fallback')
     parser.add_argument('--modules-root', type=Path, help='extracted Fedora RPM root for a candidate verity boot')
     parser.add_argument('--release', help='kernel release matching --kernel')
     parser.add_argument('--efi-guest', action='store_true', help='also boot the UKI in isolated EDK II')
@@ -328,7 +369,7 @@ def main():
         case = TrialTests()
         case.setUp()
         try:
-            exercise(case, root, fixtures, release, args.dtb, args.rust_library, packages, cli)
+            exercise(case, root, fixtures, release, args.dtb, args.rust_library, packages, cli, args.post_commit)
             if args.efi_guest:
                 command = ['bash', Path(__file__).with_name('test-efi-guest.sh'), root, release]
                 if args.firmware_tools:

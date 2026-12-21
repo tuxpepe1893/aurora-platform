@@ -2020,6 +2020,40 @@ def make_object(sysobj, args, raw_path, out, esp_uuid, stage2_path, padded, keys
         shutil.rmtree(work, ignore_errors=True)
 
 
+def signed_components(payloads):
+    """Hash the contiguous device trees and the exact inflated U-Boot update-aura ships."""
+    at, trees = 0, set()
+    while payloads.startswith(b'\xd0\x0d\xfe\xed', at):
+        size = int.from_bytes(payloads[at + 4:at + 8], 'big')
+        if size < 40 or size > len(payloads) - at:
+            raise Refusal('invalid DTB length in the signed Stage 2 payloads.')
+        trees.add(hashlib.sha256(payloads[at:at + size]).hexdigest())
+        at += size
+    if not trees:
+        raise Refusal('no DTBs at the start of the signed Stage 2 payloads.')
+    # A seed in an unrelated gzip member must not qualify the image that Aura loads.
+    found, _, members = uboot_seed_regions(payloads)
+    if (len(found) != 1 or found[0][0] is None or members[found[0][0]][0] != at):
+        raise Refusal('expected a seeded gzip U-Boot immediately after the signed DTBs.')
+    return trees, hashlib.sha256(members[found[0][0]][2]).hexdigest()
+
+
+def check_trial_markers(esp, stage2, *, committed=False):
+    """An armed, spent or malformed marker and an interrupted rotation all need resolution."""
+    markers = [os.path.join(esp, 'aura-try'), stage2 + '.prev.saved']
+    if stage2.endswith(STAGE2_CONFINED):
+        markers += [os.path.join(os.path.dirname(stage2), n) for n in ('ctxr.pin', 'ctxr.tmp')]
+    if committed:
+        markers.append(stage2 + '.next')
+    for path in markers:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        raise Refusal(f'a Stage 2 trial is armed or unresolved ({path}). Check aurora-stage2-commit.service '
+                      'and the recovery instructions before continuing.')
+
+
 def check_enforcing_boot(top, entries, data, loader, kid, secver):
     """Require a successful rehearsal of the exact signed Stage 2 and installed UKI."""
     trailer = read_trailer(data)
@@ -2035,6 +2069,7 @@ def check_enforcing_boot(top, entries, data, loader, kid, secver):
         raise Refusal('this boot needs secure-flavour stages and an enforcing Stage 2 and UEFI handoff.')
     tail = payload_region(data[:trailer[0]])
     payload_digest = hashlib.sha256(tail[4096:]).hexdigest()
+    trees, uboot = signed_components(tail[4096:])
     for stage, component in (('stage2', 'payloads'), ('stage2', 'dtb'), ('stage2', 'kernel'), ('u-boot', 'efi-image')):
         checks = [e for e in entries if e['stage'] == stage and e['component'] == component]
         if not checks or any(e['policy'] != 'enforce' or e['verdict'] != 'verified'
@@ -2043,8 +2078,143 @@ def check_enforcing_boot(top, entries, data, loader, kid, secver):
         if component == 'payloads' and (len(checks) != 1 or checks[0]['sha256'] != payload_digest
                                         or checks[0]['key_id'] != kid or checks[0]['security_version'] != secver):
             raise Refusal('the measured Stage 2 payloads differ from the signed payloads.')
+        if component == 'dtb' and (len(checks) != 1 or checks[0]['sha256'] not in trees):
+            raise Refusal('the measured DTB differs from the signed Stage 2 device trees.')
+        if component == 'kernel' and [e['sha256'] for e in checks] != [uboot]:
+            raise Refusal('the measured U-Boot differs from the signed Stage 2 payload.')
         if component == 'efi-image' and sha256_file(loader) not in {e['sha256'] for e in checks}:
             raise Refusal(f'{loader} differs from the UKI verified by U-Boot on this boot.')
+
+
+def preflight_bytes(path, limit):
+    f = open_regular(path, 'preflight input')
+    if f is None:
+        raise Refusal(f'missing preflight input {path}.')
+    with f:
+        data = f.read(limit + 1)
+    if not data or len(data) > limit:
+        raise Refusal(f'invalid size for {path}.')
+    return data
+
+
+def trial_record(path):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise Refusal(f'duplicate field in {path}.')
+        return fields
+
+    try:
+        record = json.loads(preflight_bytes(path, 65536).decode(), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Refusal(f'invalid Stage 2 trial record {path}.')
+    if not isinstance(record, dict):
+        raise Refusal(f'invalid Stage 2 trial record {path}.')
+    return record
+
+
+def check_committed_images(sysobj, esp, target, active, fallback):
+    """The Fedora updater retains .next.json and records the result on the root filesystem."""
+    digest = hashlib.sha256(active).hexdigest()
+    details = trial_record(target + '.next.json')
+    attempt = trial_record(sysobj.path('/var/lib/aurora-stage2/attempts/' + digest))
+    path = os.path.relpath(target, esp) + '.next'
+    kernel = sysobj.running_kernel()
+    if ('result' in details or not kernel or details.get('kernel') != kernel or details.get('path') != path
+            or details.get('sha256') != digest or details.get('previous_sha256') != hashlib.sha256(fallback).hexdigest()
+            or attempt != dict(details, result='committed')):
+        raise Refusal('the Stage 2 receipt and committed attempt must match both images and the running kernel.')
+    # The property survives commit for the rest of the trial boot.
+    trial = dt_str(sysobj, '/chosen/aurora,trial')
+    if trial is not None and trial != path:
+        raise Refusal('the booted trial path differs from the committed Stage 2.')
+
+
+def owner_boot_files(sysobj, cfg, args, report, work):
+    """Verify public artifacts only. Check the same snapshots with every external tool."""
+    esp = sysobj.esp(cfg)
+    target = stage2_target(sysobj, cfg, args)
+    if sysobj.dt_esp_mount() != esp or os.path.realpath(esp) != esp:
+        raise Refusal('the configured ESP does not match the mounted ESP named by this boot.')
+    check_trial_markers(esp, target, committed=True)
+    snapshots = {}
+
+    def snapshot(path, name, limit):
+        if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+            raise Refusal(f'unexpected symlink in parent directory of {path}.')
+        data = preflight_bytes(path, limit)
+        dest = os.path.join(work, name)
+        with open(dest, 'xb') as f:
+            f.write(data)
+        snapshots[path] = (limit, hashlib.sha256(data).digest())
+        return dest, data
+
+    pub, public = snapshot(os.path.join(sysobj.key_dir(cfg), 'stage2.pub'), 'stage2.pub', 32)
+    if len(public) != 32:
+        raise Refusal('stage2.pub must be 32 bytes.')
+    kid = stage2_key_id(public)
+    loader = snapshot(os.path.join(esp, BOOT_LOADER), 'BOOTAA64.EFI', 256 << 20)[0]
+    if not is_uki(loader):
+        raise Refusal('the installed EFI loader is not a UKI.')
+    images = {}
+    for role, path in (('active', target), ('fallback', target + '.prev')):
+        filename, data = snapshot(path, role, 16 << 20 if target.endswith(STAGE2_CONFINED) else 64 << 20)
+        v, _, sv = stage2_verdict(sysobj, args, filename, pub)
+        if v != 'verified':
+            raise Refusal(f'{role} Stage 2 signature check failed ({v}).')
+        if uboot_seed_state(data) != 'owner keys' or seed_verdict(loader, seed_db_certs(data)) != 'verified':
+            raise Refusal(f'{role} U-Boot does not verify the installed UKI.')
+        enforcing = enforced_stage2(data)
+        if not enforcing:
+            report['issues'].append(f'{role} Stage 2 has an image signature only. Payload enforcement is required.')
+        elif role == 'fallback':
+            signed_components(payload_region(data[:read_trailer(data)[0]])[4096:])
+        report[role] = {'security_version': sv, 'payloads_enforced': enforcing, 'uki_verified': True}
+        images[role] = data
+    check_committed_images(sysobj, esp, target, images['active'], images['fallback'])
+    report['committed'] = True
+    # Stage 1's private floor is unknown. Its verified version is a conservative bound.
+    sv = report['active']['security_version']
+    if report['fallback']['security_version'] < sv:
+        report['issues'].append('the fallback is below the active security version.')
+    top, entries = boot_record(sysobj)
+    s1 = stage1_check(entries)
+    if not s1 or s1['policy'] != 'enforce' or s1['verdict'] != 'verified' or s1['key_id'] != kid:
+        raise Refusal('Stage 1 did not enforce verification with this owner key.')
+    if report['active']['payloads_enforced']:
+        check_enforcing_boot(top, entries, images['active'], loader, kid, sv)
+    for path, (limit, digest) in snapshots.items():
+        if hashlib.sha256(preflight_bytes(path, limit)).digest() != digest:
+            raise Refusal(f'{path} changed during preflight.')
+    check_committed_images(sysobj, esp, target, images['active'], images['fallback'])
+    check_trial_markers(esp, target, committed=True)
+
+
+def cmd_stage2_preflight(sysobj, cfg, args):
+    """Post-commit checks only. Never attempt unlock, change policy or claim tested recovery."""
+    state = sysobj.read(BOOT_SECURITY + '/state', '').strip()
+    advisory = sysobj.read(BOOT_SECURITY + '/advisory', '').strip()
+    report = {'chain_state': state, 'advisory': advisory, 'committed': False,
+              'sep_chain_eligible': state == 'verified' and advisory == '0', 'issues': []}
+    if not report['sep_chain_eligible']:
+        report['issues'].append('strict SEP unlock requires verified chain state and advisory 0.')
+    if efivar(sysobj, 'SecureBoot') != 1 or efivar(sysobj, 'SetupMode') != 0:
+        report['issues'].append('EFI SecureBoot=1 and SetupMode=0 are required.')
+    if not re.search(r'\[(integrity|confidentiality)\]', sysobj.read(LOCKDOWN_FILE, '')):
+        report['issues'].append('kernel lockdown is inactive or unknown.')
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            owner_boot_files(sysobj, cfg, args, report, work)
+    except (Refusal, OSError) as error:
+        report['issues'].append(str(error))
+    report['status'] = 'blocked' if report['issues'] else 'passed'
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print('Owner boot checks ' + report['status'] + '. Independent unlock and recovery remain untested.')
+        for issue in report['issues']:
+            print('- ' + issue)
+    return int(bool(report['issues']))
 
 
 def cmd_stage1_build(sysobj, cfg, args):
@@ -2120,9 +2290,7 @@ def cmd_stage1_build(sysobj, cfg, args):
                           'with the audit Stage 1 and check its record first.')
         if ssv is None or ssv < floor:
             raise Refusal(f'{stage2} carries security version {ssv}, below the floor {floor}.')
-        marker = os.path.join(esp, 'aura-try')
-        if os.path.exists(marker) and open(marker, 'rb').read().startswith(b'armed'):
-            raise Refusal('an aura-try Stage 2 trial is armed; let it finish (reboot) before enforcing.')
+        check_trial_markers(esp, stage2)
         nxt = stage2 + '.next'
         if os.path.exists(nxt):
             # Hold a staged .next to the same key and floor as Stage 2, as the README states.
@@ -2534,6 +2702,10 @@ def parser():
         s.add_argument('--path', metavar='PATH', help='this Stage 2 file instead of the one Stage 1 loads')
         s.add_argument('--aura-dir', metavar='DIR')
         s.set_defaults(func=func)
+    s = s2.add_parser('preflight', help='read-only checks after a committed Fedora owner Stage 2 trial')
+    s.add_argument('--json', action='store_true')
+    s.add_argument('--aura-dir', metavar='DIR')
+    s.set_defaults(func=cmd_stage2_preflight)
     s = s2.add_parser('hook', help='used by update-aura: write INPUT to OUTPUT, signed when Stage 2 signing is on')
     s.add_argument('input')
     s.add_argument('output')

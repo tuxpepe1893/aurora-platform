@@ -1703,7 +1703,7 @@ def stage2_image(old=False, lines=b'chosen.x=1\n', uboot='gzip'):
                'none': gzip.compress(b'an older u-boot' * 64, mtime=0),
                'twice': gzip.compress(uboot_image(), mtime=0) * 2,
                'malformed': gzip.compress(uboot_image(8192), mtime=0)}[uboot]
-    return bytes(head) + b'\xd0\x0d\xfe\xed' + bytes(60) + payload + lines
+    return bytes(head) + struct.pack('>II', 0xd00dfeed, 64) + bytes(56) + payload + lines
 
 
 def enforcing_image(key=SEED, floor=1):
@@ -1896,6 +1896,8 @@ class Stage1Tests(TempCase):
         self.record(fx)
         (fx.esp / 'aura-try').write_bytes(b'armed\nm1n1/boot.bin.next\n')
         self.assertIn('trial is armed', fx.run('stage1', 'build', '--enforce').stderr)
+        (fx.esp / 'aura-try').write_bytes(b'spent\nm1n1/boot.bin.next\n')
+        self.assertIn('unresolved', fx.run('stage1', 'build', '--enforce').stderr)
         (fx.esp / 'aura-try').unlink()
         # Signed without UEFI keys, the Stage 2's U-Boot has an empty Secure Boot seed.
         r = fx.run('stage1', 'build', '--enforce', '--volume', 'Fedora')
@@ -2458,25 +2460,15 @@ class Stage1Tests(TempCase):
                              ('flavour', 'secure'), ('uefi-secure-boot', 'enforcing')):
             (node / field).write_bytes(value.encode() + b'\0')
         self.assertIn('lacks verified stage2 payloads', fx.run(*args).stderr)
-        loader = fx.esp / sb.BOOT_LOADER
-        payloads = sb.payload_region(body)[4096:]
-        for i, (stage, component, source) in enumerate((('stage2', 'payloads', payloads), ('stage2', 'dtb', b'dtb'),
-                                                        ('stage2', 'kernel', b'kernel'),
-                                                        ('u-boot', 'efi-image', loader.read_bytes())), 1):
-            entry = node / f'measurement@{i}'
-            entry.mkdir()
-            for field, value in (('stage', stage), ('component', component),
-                                 ('policy', 'enforce'), ('verdict', 'verified')):
-                (entry / field).write_bytes(value.encode() + b'\0')
-            (entry / 'sha256').write_bytes(hashlib.sha256(source).digest())
-        for field in ('security-version', 'key-id'):
-            shutil.copyfile(node / 'measurement@0' / field, node / 'measurement@1' / field)
+        self.payload_measurements(fx, node, body)
         for prop, value, reason in (('flavour', b'dev\0', 'UEFI handoff'),
                                     ('uefi-secure-boot', b'audit\0', 'UEFI handoff'),
                                     ('state', b'verified\0', 'UEFI handoff'),
                                     ('measurement@1/sha256', b'x' * 32, 'measured Stage 2 payloads'),
                                     ('measurement@2/policy', b'audit\0', 'lacks verified stage2 dtb'),
                                     ('measurement@3/verdict', b'measured\0', 'lacks verified stage2 kernel'),
+                                    ('measurement@2/sha256', b'x' * 32, 'measured DTB differs'),
+                                    ('measurement@3/sha256', b'x' * 32, 'measured U-Boot differs'),
                                     ('measurement@4/sha256', b'x' * 32, 'differs from the UKI')):
             path = node / prop
             before = path.read_bytes()
@@ -2492,6 +2484,134 @@ class Stage1Tests(TempCase):
         (node / 'state').write_bytes(b'verified\0')
         r = fx.run(*args)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_signed_components_are_adjacent_and_unambiguous(self):
+        data = sb.payload_region(enforcing_image())
+        second = data[:62] + b'v2'
+        trees, uboot = sb.signed_components(second + data)
+        self.assertEqual(trees, {hashlib.sha256(d).hexdigest() for d in (data[:64], second)})
+        self.assertEqual(uboot, hashlib.sha256(uboot_image()).hexdigest())
+        for bad in (data[1:], data[:4] + bytes(4) + data[8:], data[:4] + b'\xff' * 4 + data[8:],
+                    second + b'junk' + data, second + gzip.compress(b'unseeded') + data[64:],
+                    sb.payload_region(stage2_image(uboot='twice'))):
+            with self.assertRaises(sb.Refusal):
+                sb.signed_components(bad)
+
+    def payload_measurements(self, fx, node, body):
+        loader = fx.esp / sb.BOOT_LOADER
+        payloads = sb.payload_region(body)[4096:]
+        for i, (stage, component, source) in enumerate((('stage2', 'payloads', payloads), ('stage2', 'dtb', payloads[:64]),
+                                                        ('stage2', 'kernel', sb.gzip_members(payloads)[0][2]),
+                                                        ('u-boot', 'efi-image', loader.read_bytes())), 1):
+            entry = node / f'measurement@{i}'
+            entry.mkdir()
+            for field, value in (('stage', stage), ('component', component),
+                                 ('policy', 'enforce'), ('verdict', 'verified')):
+                (entry / field).write_bytes(value.encode() + b'\0')
+            (entry / 'sha256').write_bytes(hashlib.sha256(source).digest())
+        for field in ('security-version', 'key-id'):
+            shutil.copyfile(node / 'measurement@0' / field, node / 'measurement@1' / field)
+
+    def committed_trial(self, legacy=False):
+        fx = self.ready(chip='t8132', board='j715')
+        for args in (('keys', 'create'), ('uki', 'build', KVER), ('enable',)):
+            check = fx.run(*args)
+            self.assertEqual(check.returncode, 0, check.stderr)
+        boot = fx.esp / sb.STAGE2_CONFINED
+        nxt = boot.with_suffix('.bin.next')
+        previous = boot.with_suffix('.bin.prev')
+        boot.write_bytes(enforcing_image())
+        nxt.write_bytes(stage2_image() if legacy else enforcing_image() + b'chosen.test=previous\n')
+        check = fx.run('stage2', 'sign')
+        self.assertEqual(check.returncode, 0, check.stderr)
+        nxt.rename(previous)
+        # A preflight needs the public file only. Reading the private key would fail.
+        (fx.keys / 'stage2.key').unlink()
+        (fx.keys / 'stage2.key').mkdir()
+        self.record(fx, policy='enforce')
+        image = boot.read_bytes()
+        body = image[:sb.read_trailer(image)[0]]
+        node = fx.root / 'proc/device-tree/chosen/aurora,boot-security'
+        for field, value in (('stage', 'stage2'), ('policy', 'enforce'), ('state', 'verified'),
+                             ('flavour', 'secure'), ('uefi-secure-boot', 'enforcing')):
+            (node / field).write_bytes(value.encode() + b'\0')
+        (node / 'measurement@0/sha256').write_bytes(hashlib.sha256(body).digest())
+        self.payload_measurements(fx, node, body)
+        path = sb.STAGE2_CONFINED + '.next'
+        (node.parent / 'aurora,trial').write_bytes(path.encode() + b'\0')
+        details = {'path': path, 'kernel': KVER, 'sha256': hashlib.sha256(image).hexdigest(),
+                   'previous_sha256': hashlib.sha256(previous.read_bytes()).hexdigest(),
+                   'dtb_offset': len(body) - len(sb.payload_region(body)) + 4096, 'generation': 'test'}
+        boot.with_suffix('.bin.next.json').write_text(json.dumps(details))
+        ledger = fx.root / 'var/lib/aurora-stage2/attempts' / details['sha256']
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text(json.dumps(dict(details, result='committed')))
+        dev = f'/dev/disk/by-partuuid/{ESP_UUID}'
+        for name, data in ((dev, b''), ('/proc/self/mountinfo', f'1 2 3:4 / /boot/efi rw - vfat {dev} rw\n'.encode()),
+                           (sb.BOOT_SECURITY + '/state', b'verified\n'), (sb.BOOT_SECURITY + '/advisory', b'0\n'),
+                           (sb.LOCKDOWN_FILE, b'none [integrity] confidentiality\n'),
+                           (f'{sb.EFIVARS}/SecureBoot-{sb.EFI_GLOBAL}', bytes(4) + b'\1'),
+                           (f'{sb.EFIVARS}/SetupMode-{sb.EFI_GLOBAL}', bytes(5))):
+            dest = fx.root / name.lstrip('/')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        return fx, boot, ledger, node
+
+    def preflight(self, fx, reason=None):
+        check = fx.run('stage2', 'preflight', '--json')
+        self.assertEqual(check.returncode, int(bool(reason)), check.stdout + check.stderr)
+        report = json.loads(check.stdout)
+        self.assertEqual(report['status'], 'blocked' if reason else 'passed')
+        if reason:
+            self.assertIn(reason, ' '.join(report['issues']))
+        else:
+            self.assertTrue(report['committed'] and report['sep_chain_eligible'])
+            self.assertFalse(report['issues'])
+        return report
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_preflight_post_commit_and_runtime_evidence(self):
+        fx, boot, ledger, node = self.committed_trial()
+        before = {p: p.read_bytes() for p in fx.esp.rglob('*') if p.is_file()}
+        self.preflight(fx)
+        (node.parent / 'aurora,trial').unlink()
+        self.preflight(fx)
+        for path, bad, reason in ((ledger, b'{}', 'committed attempt'), (ledger, b'{"x":0,"x":1}', 'duplicate field'),
+                                  (boot.with_suffix('.bin.next.json'), b'{', 'invalid Stage 2 trial record'),
+                                  (fx.root / 'proc/self/mountinfo', b'', 'mounted ESP'),
+                                  (fx.root / 'proc/sys/kernel/osrelease', b'wrong', 'running kernel'),
+                                  (fx.root / sb.BOOT_SECURITY[1:] / 'advisory', b'1', 'strict SEP'),
+                                  (fx.root / sb.BOOT_SECURITY[1:] / 'state', b'partial', 'strict SEP'),
+                                  (fx.root / sb.LOCKDOWN_FILE[1:], b'[none] integrity', 'lockdown'),
+                                  (fx.root / sb.EFIVARS[1:] / f'SetupMode-{sb.EFI_GLOBAL}', bytes(4) + b'\1', 'EFI'),
+                                  (node / 'measurement@0/key-id', bytes(8), 'owner key'),
+                                  (node / 'measurement@0/sha256', bytes(32), 'Stage 1 measurement'),
+                                  (boot.with_suffix('.bin.prev'), b'unsigned', 'fallback Stage 2 signature'),
+                                  (fx.esp / sb.BOOT_LOADER, b'wrong', 'UKI')):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(bad)
+                self.preflight(fx, reason)
+                path.write_bytes(original)
+        for num, reason in ((2, 'measured DTB'), (3, 'measured U-Boot')):
+            shutil.copytree(node / f'measurement@{num}', node / 'measurement@5')
+            self.preflight(fx, reason)
+            shutil.rmtree(node / 'measurement@5')
+        for name in ('aura-try', 'm1n1/ctxr.pin', 'm1n1/ctxr.tmp', sb.STAGE2_CONFINED + '.next',
+                     sb.STAGE2_CONFINED + '.prev.saved'):
+            path = fx.esp / name
+            path.symlink_to('absent')
+            self.preflight(fx, 'unresolved')
+            path.unlink()
+        self.assertEqual(before, {p: p.read_bytes() for p in fx.esp.rglob('*') if p.is_file()})
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_preflight_requires_a_payload_enforcing_fallback(self):
+        fx, _, _, _ = self.committed_trial(legacy=True)
+        report = self.preflight(fx, 'fallback Stage 2 has an image signature only')
+        self.assertTrue(report['active']['payloads_enforced'])
+        self.assertTrue(report['fallback']['uki_verified'])
+        self.assertFalse(report['fallback']['payloads_enforced'])
 
     def test_stage2_hook(self):
         fx = self.ready()

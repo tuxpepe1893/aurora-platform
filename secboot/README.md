@@ -141,14 +141,16 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   `KEY_OWNER=aurora`, no `stage2.pub`, no Apple chip in the device tree, the Stage 2 file missing on the ESP,
   a signature security version below the floor, too little space. `--enforce` is also refused unless this
   boot's record shows the Stage 1 next-stage entry `audit` (or `enforce`) and `verified` with this key, the
-  ESP Stage 2 (and a staged `.next`) verifies with this key at or above the floor, no `aura-try` trial is
-  armed, and each Stage 2 has a U-Boot seed whose keys verify the installed UKI. Stage 2 signing must be on,
+  ESP Stage 2 (and a staged `.next`) verifies with this key at or above the floor, no trial marker or
+  interrupted backup rotation remains, and each Stage 2 has a U-Boot seed whose keys verify the installed UKI.
+  Stage 2 signing must be on,
   and the updater must sign (`/usr/share/aurora/stage2-sign-hook` or
   `/etc/aurora/stage2-sign-hook`) or `--sign-stage2-by-hand` is given.
   Add `--require-payloads` to `stage1 build --enforce` to check that both images enforce signed
   payloads. This mode checks the active image and payloads against this boot's measurements, requires
-  verified DTB and kernel records under enforcement and matches the installed UKI to a verified
-  U-Boot EFI measurement. These checks apply when creating the object. Enrolment still requires Recovery.
+  exactly one verified DTB matching one of the signed device trees and one verified kernel matching
+  the decompressed, seeded U-Boot. It matches the installed UKI to a verified U-Boot EFI measurement.
+  These checks apply when creating the object. Enrolment still requires Recovery.
 - `stage2 sign [--path P]`: sign the Stage 2 Stage 1 loads (and a staged `.next`) with `stage2.key`, through
   aura's `secboot_sign.py sign-image`; an existing trailer is replaced. Refused when Stage 2 signing is off.
   Before signing it puts the `seed` of `KEY_DIR`'s PK, KEK and db in Stage 2's U-Boot (aurora-silicon/u-boot `aurora-wip`): the
@@ -163,6 +165,22 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   what its U-Boot seed holds (`owner keys`, `empty`, `none` or `unreadable`). It exits 1 unless all verify.
   An enforcing Stage 2 must pass both signature checks. With `--require-payloads`, an image without
   the enforcing policy also fails.
+- `stage2 preflight [--json]` runs read-only checks after a Fedora owner trial has committed.
+  Run `sudo aurora-secboot stage2 preflight --json` with matching Aura tools and `sbverify`.
+  This needs read access to `KEY_DIR/stage2.pub`, the ESP named by the device tree, the updater's
+  committed attempt under `/var/lib/aurora-stage2/attempts` and the kernel's boot evidence.
+  Only the public key is used. Verification works on temporary copies.
+  The retained `.next.json` must match the attempt, running kernel and both installed Stage 2 files.
+  A surviving `aurora,trial` property is expected on the commit boot. Any pending `.next`,
+  `aura-try`, CTXR pin, temporary pin or interrupted rotation blocks the check.
+  Both images must enforce signed payloads and verify the same installed UKI. As the enrolled floor
+  is private, the fallback must carry at least the active security version. The active image must
+  match the enforced measurements. Linux must show lockdown and EFI Secure Boot outside setup mode.
+  `sep_chain_eligible` reports only the strict SEP chain condition of `state=verified` and `advisory=0`.
+  Exit 1 means a check failed or evidence is unavailable. After the first enforcing trial a working
+  image-only `.prev` can still fail this check. Preserve it and stay in audit mode.
+  Exit 0 leaves independent disk unlock, booting the fallback, external recovery and filesystem
+  integrity to be tested separately. This command never changes enrolment or SEP policy.
 - `stage2 hook IN OUT`: for updaters (update-aura's `bootchain.py`): write `IN` to `OUT`, signed when Stage 2
   signing is on, unchanged otherwise (also when the configuration is absent, or when the Stage 2's aura is
   older than 1.0.0b11 and cannot skip a trailer, unless `STAGE2_SIGN=yes`). Signing is deterministic, so the

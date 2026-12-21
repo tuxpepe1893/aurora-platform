@@ -37,6 +37,12 @@ synthetic measurements and builds test Stage 1 objects without enrolling
 them. The optional `--rust-library` takes a trusted native shared library
 exporting Aura's production `aura_secboot_verify`.
 
+Add `--post-commit` when testing an updated `aurora-secboot` that includes
+`stage2 preflight`. This signs a separate fallback before arming the simulated
+trial, checks the resulting rotated images, receipt and committed attempt,
+and confirms that simulated advisory evidence blocks the check. The original
+0.1.13-23 package lacks this command. The test never accesses a physical SEP.
+
 ## Optional guest boot
 
 The guest test needs KVM on ARM64, QEMU with the UEFI variable service,
