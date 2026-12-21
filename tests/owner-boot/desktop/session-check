@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Only install this probe in disposable offline fixtures. It powers the VM off.
+set -eu
+grep -qw aurora_efi_guest=1 /proc/cmdline
+[[ $EUID -eq 0 && -c /dev/ttyAMA0 ]]
+exec >/dev/ttyAMA0 2>&1
+echo DESKTOP-CHECK
+trap 'echo "desktop line $LINENO"' ERR
+trap 'echo DESKTOP-EXIT "$?"; systemctl --no-block poweroff' EXIT
+uname -r
+findmnt -n -o SOURCE,FSTYPE,OPTIONS /
+findmnt -n -o SOURCE,FSTYPE,OPTIONS /var
+grep -qx system /sys/block/dm-0/dm/name
+grep -qx 1 /sys/block/dm-0/ro
+grep -qx persistent /sys/block/dm-1/dm/name
+grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
+test "$(findmnt -rn -o MAJ:MIN /var)" = "$(cat /sys/block/dm-1/dev)"
+test "$(findmnt -rn -o MAJ:MIN /)" = "$(cat /sys/block/dm-0/dev)"
+test "$(getenforce)" = Enforcing
+echo DESKTOP-SELINUX-ENFORCING
+test -d /home/vmcheck
+test "$(id -u vmcheck)" = 1000
+passwd -S vmcheck |grep -E '^vmcheck L'
+for ((i=0;i<38;i++)); do
+    if pgrep -u vmcheck -x gnome-shell >/dev/null &&
+        systemctl is-active --quiet gdm &&
+        test -S /run/user/1000/wayland-0; then
+        session=$(loginctl show-user vmcheck -p Display --value)
+        if [[ -n $session && $(loginctl show-session "$session" -p Type --value) == wayland &&
+            $(loginctl show-session "$session" -p Active --value) == yes ]]; then
+            sleep 6
+            pgrep -u vmcheck -x gnome-shell >/dev/null
+            loginctl show-session "$session" -p Type -p Active -p Class -p Desktop
+            # shellcheck disable=SC2016
+            runuser -u vmcheck -- bash -c 'set -e; cd "$HOME"; if [[ -f .test-first ]]; then grep -qx guest .test-first; echo DESKTOP-RESTORED; else echo guest >.test-first; echo DESKTOP-FIRST; fi'
+            failures=$(systemctl --failed --no-legend --no-pager)
+            if [[ -n $failures ]]; then printf '%s\n' "$failures"; exit 1; fi
+            systemctl show var.mount -p Options -p Before
+            systemctl is-active colord
+            systemctl show aurora-stage2-commit.service -p ConditionResult -p ActiveState
+            test "$(systemctl show aurora-stage2-commit.service -p ConditionResult --value)" = no
+            sync
+            echo DESKTOP-PASS
+            exit 0
+        fi
+    fi
+    sleep 2
+done
+systemctl --failed --no-pager |head -20
+loginctl list-sessions
+journalctl -b -u gdm -n 14 --no-pager
+journalctl -b -p err -n 12 --no-pager
+exit 1

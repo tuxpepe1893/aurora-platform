@@ -1,0 +1,58 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+umask 077
+[[ $EUID -ne 0 ]]
+[[ $# -eq 1 || ( $# -eq 2 && $2 == fallback ) ]] || exit 2
+cd -- "$1"
+release=$(<release)
+[[ $release =~ ^[a-zA-Z0-9+._-]+$ ]]
+if [[ $# -eq 2 ]]; then test -s previous.ext4; fi
+for file in esp.img vars.json system.ext4 A.tree state.img key.img; do
+    [[ -f $file && ! -L $file ]]
+done
+test -s esp.img
+test -s vars.json
+log=$(mktemp desktop.XXXXXXXX)
+echo "$log"
+cp vars.json "$log.vars"
+fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
+devices=()
+expected=A
+images=(root-A:system.ext4 tree-A:A.tree)
+if [[ -s previous.ext4 ]]; then
+    [[ -f previous.ext4 && ! -L previous.ext4 && -f previous.tree && ! -L previous.tree ]]
+    expected=B
+    tree=A.tree
+    if [[ ${2:-} == fallback ]]; then
+        expected=A
+        tree=previous.tree
+    fi
+    images=(root-A:previous.ext4 tree-A:previous.tree root-B:system.ext4 tree-B:"$tree")
+fi
+for spec in "${images[@]}" persistent:state.img test-key:key.img; do
+    id=${spec%%:*}
+    file=${spec#*:}
+    access=on
+    if [[ $id == persistent ]]; then access=off; fi
+    devices+=(-drive "if=none,id=$id,format=raw,readonly=$access,file=$file"
+              -device "virtio-blk-pci,drive=$id,serial=$id")
+done
+timeout -k 10s 540s nice -n 10 qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+    -cpu host -accel kvm -smp 3 -m 2560 -no-user-config -nodefaults -no-reboot \
+    -display none -nic none -serial stdio -monitor none -device virtio-gpu-pci \
+    -device qemu-xhci -device usb-kbd -device usb-tablet \
+    -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
+    -device virtio-rng-pci -device "uefi-vars-sysbus,jsonfile=$log.vars" \
+    -drive if=none,id=esp,format=raw,readonly=on,file=esp.img \
+    -device virtio-blk-pci,drive=esp,bootindex=1 "${devices[@]}" >"$log" 2>&1
+for evidence in "PASS EFI guest owner $release" "VERIFIED $expected" DESKTOP-ROOT-AND-STATE DESKTOP-SELINUX-ENFORCING DESKTOP-PASS; do
+    grep -aF "$evidence" "$log"
+done
+grep -aE 'DESKTOP-(FIRST|RESTORED)' "$log"
+
+if [[ $# -eq 2 ]]; then grep -aF 'REJECT B integrity' "$log"; fi
+grep -aF 'DESKTOP-EXIT 0' "$log"
+grep -aF 'reboot: Power down' "$log"
+if [[ -s previous.ext4 ]]; then grep -aF DESKTOP-RESTORED "$log"; fi
+if grep -aEq 'Failed unmounting|Kernel panic|DESKTOP-EXIT [1-9]' "$log"; then exit 1; fi

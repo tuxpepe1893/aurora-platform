@@ -1,0 +1,86 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# PID 1 only in a disposable AArch64 QEMU test guest.
+[[ $$ == 1 ]] || exit 1
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+set -eu
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs tmpfs /run
+exec </dev/console >/dev/console 2>&1
+grep -qw aurora_efi_guest=1 /proc/cmdline || exit 1
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+mount -t securityfs securityfs /sys/kernel/security
+sb=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c)
+[[ $sb == *1 && $((sb)) == 1 ]]
+grep -Fq '[integrity]' /sys/kernel/security/lockdown
+grep -q '^Y' /sys/module/module/parameters/sig_enforce
+grep -q '^1' /proc/sys/kernel/kexec_load_disabled
+# Keep asynchronous kernel messages out of the serial test protocol.
+echo 1 >/proc/sys/kernel/printk
+echo "PASS EFI guest owner $(uname -r) secure-boot=1 lockdown=integrity module-signature=required kexec-load=disabled"
+# Both allowed roots and their preference order are inside this signed initrd.
+# The writable disk never selects a system image.
+date -u
+# The ARM VM may have no supported RTC. Use the signed build time as a floor.
+if (( $(date +%s) < $(< /etc/guest-epoch) )); then date -u -s "@$(< /etc/guest-epoch)"; fi
+modprobe virtio_pci
+modprobe dm_verity
+modprobe dm_crypt
+declare -A disks=()
+for sys in /sys/block/vd*; do
+    [[ -r $sys/serial ]] || continue
+    id=$(<"$sys/serial")
+    case $id in
+        root-[AB]|tree-[AB]|persistent|test-key) ;;
+        *) continue ;;
+    esac
+    [[ ! -v disks[$id] ]]
+    disks[$id]=${sys##*/}
+done
+stop_guest() {
+    echo "REFUSED $1"
+    systemctl --force --force poweroff
+    exit 1
+}
+state=${disks[persistent]:-}
+[[ -n $state && $(<"/sys/block/$state/ro") == 0 ]] || stop_guest 'missing writable state'
+[[ $(blkid -p -s UUID -o value "/dev/$state") == "$(< /etc/state.uuid)" ]] || stop_guest 'wrong state'
+key=${disks[test-key]:-}
+[[ -n $key && $(<"/sys/block/$key/ro") == 1 && $(<"/sys/block/$key/size") == 1 ]] || stop_guest 'missing key'
+# Read all blocks before trusting the root, including blocks unused at startup.
+while read -r slot hash <&3; do
+    [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
+    data=${disks[root-$slot]:-}
+    tree=${disks[tree-$slot]:-}
+    if [[ -z $data || -z $tree ]]; then
+        echo "SKIP $slot absent"
+        continue
+    fi
+    [[ $(<"/sys/block/$data/ro") == 1 && $(<"/sys/block/$tree/ro") == 1 ]]
+    [[ $(<"/sys/block/$data/size") == 25165824 ]]
+    table="0 25165824 verity 1 /dev/$data /dev/$tree 4096 4096 3145728 0 sha256 $hash -"
+    dmsetup create system --readonly --noudevsync --table "$table"
+    if ! dd if=/dev/dm-0 of=/dev/null bs=1048576 status=none; then
+        dmsetup status system | grep -Eq 'verity C'
+        echo "REJECT $slot integrity"
+        dmsetup remove --noudevsync system
+        continue
+    fi
+    dmsetup status system | grep -Eq 'verity V'
+    mount -t ext4 -o ro,noload /dev/dm-0 /sysroot
+    [[ $(< /sysroot/etc/slot) == "$slot" ]]
+    echo "VERIFIED $slot"
+    if ! cryptsetup open --type luks2 --key-file "/dev/$key" "/dev/$state" persistent; then
+        stop_guest 'state unlock failed'
+    fi
+    [[ $(< /sys/block/dm-1/dm/name) == persistent ]]
+    mount -t ext4 -o rw,nosuid,nodev,x-initrd.mount /dev/dm-1 /sysroot/var
+    modprobe virtio_gpu
+    echo DESKTOP-ROOT-AND-STATE
+    # The loop ends on the first fully verified root.
+    # shellcheck disable=SC2093
+    exec switch_root /sysroot /usr/lib/systemd/systemd 3<&-
+done 3</etc/roots
+stop_guest 'no verified system'
