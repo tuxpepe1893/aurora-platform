@@ -1,6 +1,6 @@
 # Two verified system images and a persistent data disk
 
-This guest test uses one signed UKI at a time at the default ARM64 EFI path.
+The default guest test uses one signed UKI at a time at the default ARM64 EFI path.
 The signed initramfs contains the ordered root hashes for system B and
 system A, plus the expected LUKS2 volume UUID. There is no intermediate
 loader. The third UKI also checks a separate trial disk. Both systems
@@ -84,3 +84,54 @@ prevent replay of an older signed UKI. The shared firmware, UKI, kernel
 and early initramfs still need independent recovery. A real rollout also
 needs version policy, secure key delivery, application health checks and
 backwards-compatible state migrations.
+
+## Counted boots with distinct kernels
+
+This optional experiment follows [the counted UKI design](../../../secboot/counted-uki.md)
+using a single attempt, two complete ext4 roots and a separate encrypted
+data disk. It uses a signed ARM64 systemd-boot in the guest instead of
+the direct UKI path. All guest EFI files, keys and variables are temporary.
+
+Use two different Fedora ARM64 kernels with matching signed modules.
+The running release supplies A. For B, provide an absolute directory
+ending in `/usr/lib/modules/RELEASE` with vmlinuz and the full module
+tree. An extracted RPM tree works. The test also needs
+`systemd-bootaa64.efi`, `systemd-bless-boot`, 1 GiB of guest RAM and
+about 2 GiB of temporary space. From the repository root run
+
+```sh
+tests/owner-boot/rollback/test --counted "$CANDIDATE_MODULES"
+```
+
+Each signed UKI contains one kernel, its initramfs and its own root hash.
+The normal B initramfs also carries the SHA-256 digest of the exact A
+UKI it may restart into. The guest reads the selected EFI entry and
+checks the charged path before enabling restart on service failure.
+The service must verify the read-only root, unlock and check shared
+state, sync and unmount it before marking a trial good.
+
+The test compares the entire sequence of guest verdicts, the selected
+kernel releases and the encrypted history. It compares the loader,
+configuration and both UKIs byte for byte after each run. A restart
+within a case happens inside one QEMU process. Independent failure
+cases start with copies of the trial or blessed ESP and EFI variables.
+All cases reuse the same encrypted volume.
+
+| Case | Required outcome |
+|---|---|
+| Baseline and changed A during a trial | A initializes the home marker. An alternate signed A stops the trial before userspace. |
+| B fails integrity or its health service | The loader charges the attempt before entering B. A starts automatically. Repair alone does not rearm B. |
+| Healthy B | Userspace blesses B. The next cold boot selects B. |
+| Confirmed B with damaged data or stale verity tree | The initramfs verifies the approved A UKI, marks B exhausted on the guest ESP and reboots into A. |
+| Confirmed B with a different signed A or no approved predecessor | The guest powers off without changing the confirmed B entry. |
+| Both roots damaged | A also refuses to start. No restart loop. |
+| Restored B with A retired | B starts and reads the same home marker. The final history is `AAAABBAAAB`. |
+
+These 14 cases exercise 19 kernel starts plus the separate provisioning
+guest. The verity check reads the whole device before mounting. Later
+corruption, hung kernels and power loss during the FAT rename are outside
+this experiment. The ESP is writable and selection is replayable. The digest
+limits automatic recovery by B. It cannot revoke an older signed UKI or
+prevent firmware from selecting it on a later boot. The test does not
+implement a version floor, authenticate mutable data, run Apple firmware,
+or deploy a loader to a Mac.

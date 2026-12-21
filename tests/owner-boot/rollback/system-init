@@ -18,7 +18,7 @@ grep -Eq "^[0-9]+ [0-9]+ $dev / /var rw,nosuid,nodev,noexec[, ]" /proc/self/moun
 [[ -f /var/history && ! -L /var/history && -d /home && /home -ef /var/home ]]
 # The extra read-only disk requests a real service failure. Verify the
 # existing home before failing and leave the history and trial uncommitted.
-if [[ $slot == B && -f /run/trial/device ]]; then
+if [[ $slot == B && ( -f /run/trial/device || -f /run/counted-esp ) ]]; then
     for node in /sys/block/vd*; do
         [[ -r $node/serial && $(<"$node/serial") == fail-health ]] || continue
         grep -qx first-boot /home/marker
@@ -39,6 +39,9 @@ sync
 umount /var
 if [[ $slot == B && -f /run/trial/device ]]; then
     /usr/libexec/trial-commit
+fi
+if [[ $slot == B && -f /run/counted-esp ]]; then
+    /usr/libexec/counted-good
 fi
 echo "PASS systemd $slot luks2=$history"
 systemctl --force --force poweroff

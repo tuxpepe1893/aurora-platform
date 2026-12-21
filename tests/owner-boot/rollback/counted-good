@@ -1,0 +1,16 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Run in the test system only after /var was unlocked, checked and synced.
+set -eu
+[[ $(< /etc/slot) == B && -f /run/counted-trial ]] || exit 0
+grep -qw aurora_counted_guest=1 /proc/cmdline
+esp=$(< /run/counted-esp)
+[[ $esp =~ ^vd[a-z]+$ && $(<"/sys/block/$esp/serial") == counted-esp ]]
+[[ $(<"/sys/block/$esp/size") == 524288 && $(<"/sys/block/$esp/ro") == 0 ]]
+mount -t vfat -o rw,nosuid,nodev,noexec,iocharset=utf8 "/dev/$esp" /efi
+[[ -f /efi/EFI/Linux/aurora-2+0-1.efi && ! -e /efi/EFI/Linux/aurora-2.efi ]]
+/usr/lib/systemd/systemd-bless-boot --path=/efi good
+sync
+[[ ! -e /efi/EFI/Linux/aurora-2+0-1.efi && -f /efi/EFI/Linux/aurora-2.efi ]]
+umount /efi
+echo 'COUNTED blessed B'

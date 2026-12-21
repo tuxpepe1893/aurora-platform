@@ -1,0 +1,133 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Reuse the images, synthetic state and test EFI variables from test.
+: "${cli[0]:?}" "${cpu[0]:?}"
+: "${second:?}" "${work:?}" "${release:?}" "${root:?}" "${keys:?}" "${fw:?}" "${here:?}" "${install_tool:?}"
+[[ $work == /tmp/aurora-rollback.* && $PWD == "$work" && $EUID != 0 ]]
+other=${second##*/}
+[[ $other =~ ^[a-zA-Z0-9_+.-]+$ && $other != "$release" ]]
+sbsign --key "$keys/db.key" --cert "$keys/db.crt" --output loader.efi /usr/lib/systemd/boot/efi/systemd-bootaa64.efi
+sbverify --cert "$keys/db.crt" loader.efi
+printf 'timeout 0\neditor no\nauto-entries no\nauto-firmware no\n' >loader.conf
+sed -i 's/aurora_efi_guest=1/aurora_efi_guest=1 aurora_counted_guest=1 panic=1/' "$root/etc/kernel/cmdline"
+install -m644 "$here/counted-init" initrd/etc/counted-init
+"$install_tool" -D "$work/initrd" -l -a mv sync sha256sum mkdir tr
+mkdir -p "$root/usr/lib/modules/$other"
+cp "$second/vmlinuz" "$root/usr/lib/modules/$other/vmlinuz"
+module_args=(--kerneldir "$second")
+if [[ $second != /usr/lib/modules/"$other" ]]; then
+    module_args+=(-r "${second%/usr/lib/modules/*}")
+fi
+"$install_tool" -D "$work/initrd" "${module_args[@]}" -m virtio_pci dm_crypt dm_verity
+cp "$second"/modules.{order,builtin,builtin.modinfo} "initrd/usr/lib/modules/$other/"
+depmod -b initrd "$other"
+build_uki() {
+    local slot=$1 version=$2 kernel=$3 out=$4
+    printf 'ID=aurora\nNAME=Aurora\nIMAGE_ID=aurora\nIMAGE_VERSION=%s\nPRETTY_NAME="Aurora test %s"\n' "$version" "$slot" >"$root/etc/os-release"
+    printf '%s %s\n' "$slot" "$(<"$slot.hash")" >initrd/etc/roots
+    (cd initrd && find . -print0 | cpio --quiet --null -o -H newc --owner=0:0) >"$root/boot/initramfs-$kernel.img"
+    "${cli[@]}" uki build "$kernel" --output "/$out"
+    sbverify --cert "$keys/db.crt" "$root/$out"
+    cp "$root/$out" "$out"
+}
+build_uki A 0 "$release" other-a.efi
+build_uki A 1 "$release" A.efi
+build_uki B 2 "$other" retired.efi
+sha256sum A.efi | sed 's@  A.efi$@  /efi/EFI/Linux/aurora-1.efi@' >initrd/etc/approved-a.sha256
+build_uki B 2 "$other" B.efi
+mkfs.fat -C -F 32 esp.img 262144
+mmd -i esp.img ::/EFI ::/EFI/BOOT ::/EFI/Linux ::/loader
+mcopy -i esp.img loader.efi ::/EFI/BOOT/BOOTAA64.EFI
+mcopy -i esp.img loader.conf ::/loader/loader.conf
+mcopy -i esp.img A.efi ::/EFI/Linux/aurora-1.efi
+truncate -s 48M partial.img
+truncate -s 4096 extra.img
+counted_boot() {
+    local name=$1 a=$2 b=$3 expected=$4 entry=$5 hook=${6:-}
+    local image=B.efi prior=A.efi spec id file access
+    local -a devices=()
+    if [[ $hook == fail-health || $hook == changed-trial ]]; then
+        devices+=(-drive 'if=none,id=injection,format=raw,readonly=on,file=extra.img'
+                  -device 'virtio-blk-pci,drive=injection,serial=fail-health')
+    fi
+    if [[ $hook == changed-a || $hook == changed-trial ]]; then
+        prior="other-a.efi"
+    elif [[ $hook == retired ]]; then
+        image=retired.efi
+    fi
+    local tree=B.tree
+    if [[ $hook == stale-tree ]]; then tree=A.tree; fi
+    for spec in "root-A:$a" tree-A:A.tree "root-B:$b" "tree-B:$tree" persistent:state.img test-key:key.img; do
+        id=${spec%%:*}
+        file=${spec#*:}
+        access=on
+        if [[ $id == persistent ]]; then access=off; fi
+        devices+=(-drive "if=none,id=$id,format=raw,readonly=$access,file=$file"
+                  -device "virtio-blk-pci,drive=$id,serial=$id")
+    done
+    echo "Boot $name"
+    timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        "${cpu[@]}" -smp 2 -m 1024 -no-user-config -nodefaults \
+        -display none -nic none -serial stdio -monitor none \
+        -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
+        -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile=vars.json \
+        -drive if=none,id=esp,format=raw,file=esp.img \
+        -device virtio-blk-pci,drive=esp,serial=counted-esp,bootindex=1 "${devices[@]}" >"$name.log" 2>&1 ||
+        { tail -c 3400 "$name.log"; exit 1; }
+    tr -d '\r' <"$name.log" | grep -E '^(PASS EFI guest owner|LOADER|COUNTED|REJECT|SKIP|VERIFIED|PASS systemd|REFUSED|TRIAL) ' >"$name.result"
+    cat "$name.result"
+    diff -u <(printf '%b\n' "$expected") "$name.result" || { tail -c 3200 "$name.log"; exit 1; }
+    mtype -i esp.img ::/EFI/BOOT/BOOTAA64.EFI | cmp loader.efi -
+    mtype -i esp.img ::/loader/loader.conf | cmp loader.conf -
+    mtype -i esp.img ::/EFI/Linux/aurora-1.efi | cmp "$prior" -
+    if [[ -n $entry ]]; then
+        mtype -i esp.img "::/EFI/Linux/$entry" | cmp "$image" -
+        [[ $(mdir -b -i esp.img ::/EFI/Linux | wc -l) == 2 ]]
+    else
+        [[ $(mdir -b -i esp.img ::/EFI/Linux | wc -l) == 1 ]]
+    fi
+}
+policy='secure-boot=1 lockdown=integrity module-signature=required kexec-load=disabled'
+start_a="PASS EFI guest owner $release $policy\nLOADER A aurora-1.efi"
+start_b="PASS EFI guest owner $other $policy\nLOADER B aurora-2.efi"
+trial="$start_b\nCOUNTED attempting B"
+bad=aurora-2+0-1.efi
+good=aurora-2.efi
+counted_boot baseline A.img B.img "$start_a\nVERIFIED A\nPASS systemd A luks2=A" ''
+mcopy -i esp.img B.efi ::/EFI/Linux/aurora-2+1.efi
+cp esp.img armed.img
+cp vars.json armed.json
+mcopy -o -i esp.img other-a.efi ::/EFI/Linux/aurora-1.efi
+counted_boot changed-trial A.img B.img "$start_b\nREFUSED fallback UKI mismatch" "$bad" changed-trial
+cp armed.img esp.img
+cp armed.json vars.json
+rm armed.img armed.json
+counted_boot trial-damage A.img partial.img "$trial\nREJECT B integrity\nCOUNTED restart for A\n$start_a\nVERIFIED A\nPASS systemd A luks2=AA" "$bad"
+counted_boot repaired A.img B.img "$start_a\nVERIFIED A\nPASS systemd A luks2=AAA" "$bad"
+mren -i esp.img "::/EFI/Linux/$bad" ::/EFI/Linux/aurora-2+1.efi
+counted_boot late-failure A.img B.img "$trial\nVERIFIED B\nTRIAL health-failure\n$start_a\nVERIFIED A\nPASS systemd A luks2=AAAA" "$bad" fail-health
+mren -i esp.img "::/EFI/Linux/$bad" ::/EFI/Linux/aurora-2+1.efi
+counted_boot healthy A.img B.img "$trial\nVERIFIED B\nCOUNTED blessed B\nPASS systemd B luks2=AAAAB" "$good"
+counted_boot cold A.img B.img "$start_b\nVERIFIED B\nPASS systemd B luks2=AAAABB" "$good"
+# Each negative control starts with an exact copy of the healthy ESP.
+cp esp.img blessed.img
+cp vars.json blessed.json
+failure="$start_b\nREJECT B integrity\nCOUNTED exhausted confirmed B\nCOUNTED restart for A"
+counted_boot confirmed-damage A.img partial.img "$failure\n$start_a\nVERIFIED A\nPASS systemd A luks2=AAAABBA" "$bad"
+counted_boot cold-fallback A.img B.img "$start_a\nVERIFIED A\nPASS systemd A luks2=AAAABBAA" "$bad"
+cp blessed.img esp.img
+cp blessed.json vars.json
+mcopy -o -i esp.img other-a.efi ::/EFI/Linux/aurora-1.efi
+counted_boot changed-uki A.img partial.img "$start_b\nREJECT B integrity\nREFUSED fallback UKI mismatch" "$good" changed-a
+cp blessed.img esp.img
+cp blessed.json vars.json
+counted_boot stale-metadata A.img B.img "$failure\n$start_a\nVERIFIED A\nPASS systemd A luks2=AAAABBAAA" "$bad" stale-tree
+cp blessed.img esp.img
+cp blessed.json vars.json
+counted_boot both-damaged partial.img partial.img "$failure\n$start_a\nREJECT A integrity\nREFUSED no healthy fallback" "$bad"
+cp blessed.img esp.img
+cp blessed.json vars.json
+mcopy -o -i esp.img retired.efi "::/EFI/Linux/$good"
+counted_boot retired A.img partial.img "$start_b\nREJECT B integrity\nREFUSED prior system retired" "$good" retired
+counted_boot recovered A.img B.img "$start_b\nVERIFIED B\nPASS systemd B luks2=AAAABBAAAB" "$good" retired
+echo 'PASS counted EFI recovery across two kernels with shared encrypted state'
