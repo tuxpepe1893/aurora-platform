@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify the signed root and encrypted state in an ARM64 guest
+DefaultDependencies=no
+FailureAction=poweroff-force
+ConditionKernelCommandLine=aurora_efi_guest=1
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rollback-check
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console

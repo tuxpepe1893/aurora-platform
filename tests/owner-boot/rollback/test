@@ -18,23 +18,51 @@ export HOME=$work TMPDIR=$work
 cd "$work"
 install_tool=/usr/lib/dracut/dracut-install
 for dir in initrd system; do
-    mkdir -p "$dir"/{dev,proc,sys,run,etc,tmp,usr/{bin,sbin,lib,lib64}}
+    mkdir -p "$dir"/{dev,proc,sys,run,etc,tmp,usr/{bin,lib,lib64}}
+    ln -s bin "$dir/usr/sbin"
     for path in bin sbin lib lib64; do ln -s "usr/$path" "$dir/$path"; done
     ln -s /proc/self/mounts "$dir/etc/mtab"
     "$install_tool" -D "$work/$dir" -l -a bash mount umount grep systemctl uname
 done
 mkdir system/var initrd/sysroot
 cp /usr/lib/os-release system/usr/lib/os-release
-install -m755 "$here/system-init" system/usr/sbin/init
+mkdir -p system/usr/lib/systemd/system system/usr/libexec
+"$install_tool" -D "$work/system" -l -a /usr/lib/systemd/systemd /usr/lib/systemd/systemd-executor sync /usr/lib64/libkmod.so.2
+install -m755 "$here/system-init" system/usr/libexec/rollback-check
+install -m644 "$here"/rollback{.target,-check.service} system/usr/lib/systemd/system/
+ln -s var/home system/home
+touch system/etc/machine-id
+echo 'root:x:0:0:root:/root:/bin/bash' >system/etc/passwd
+echo 'root:x:0:' >system/etc/group
 install -m755 "$here/init" initrd/init
-"$install_tool" -D "$work/initrd" -l -a od dmsetup modprobe dd switch_root blkid
-"$install_tool" -D "$work/initrd" --kerneldir "$modules" -m virtio_pci dm_verity
+"$install_tool" -D "$work/initrd" -l -a od dmsetup modprobe dd switch_root blkid cryptsetup
+"$install_tool" -D "$work/initrd" --kerneldir "$modules" -m virtio_pci dm_verity dm_crypt
 cp "$modules"/modules.{order,builtin,builtin.modinfo} "initrd/usr/lib/modules/$release/"
 depmod -b initrd "$release"
-mkdir state
-touch state/history
-mkfs.ext4 -q -d state -F state.img 16M
-blkid -p -s UUID -o value state.img >initrd/etc/state.uuid
+# The provisioning VM sees a fresh LUKS file and one disposable key only.
+# Never include the key, filesystem creator or provisioning script in the UKI.
+cpu=(-cpu max -accel tcg)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then cpu=(-cpu host -accel kvm); fi
+dd if=/dev/urandom of=key.img bs=512 count=1 status=none
+dd if=/dev/urandom of=other-key.img bs=512 count=1 status=none
+truncate -s 64M state.img
+cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img state.img
+cryptsetup luksUUID state.img >initrd/etc/state.uuid
+cp -a initrd setup
+install -m755 "$here/provision-init" setup/init
+"$install_tool" -D "$work/setup" -l -a mkdir mkfs.ext4
+(cd setup && find . -print0 | cpio --null -o -H newc --owner=0:0) >setup.img
+timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+    "${cpu[@]}" -smp 2 -m 768 -no-user-config -nodefaults -no-reboot \
+    -display none -nic none -serial stdio -monitor none \
+    -kernel "$modules/vmlinuz" -initrd setup.img \
+    -append 'console=ttyAMA0 aurora_disposable_setup=1 panic=1' \
+    -drive if=none,format=raw,id=state,file=state.img \
+    -device virtio-blk-pci,drive=state,serial=setup-state \
+    -drive if=none,format=raw,id=testkey,file=key.img,readonly=on \
+    -device virtio-blk-pci,drive=testkey,serial=test-key >setup.log 2>&1 ||
+    { tail -c 2000 setup.log; exit 1; }
+grep -F 'PASS initialized LUKS2 guest data' setup.log || { tail -c 2000 setup.log; exit 1; }
 mkfs.ext4 -q -F other.img 16M
 for slot in B A; do
     echo "$slot" >system/etc/slot
@@ -52,7 +80,7 @@ sed 's/^KEY_OWNER=aurora/KEY_OWNER=owner/' "$platform/secboot/secboot.conf" >"$r
 cp /usr/lib/os-release "$root/etc/os-release"
 cp "$stub" "$root$stub"
 cp "$modules/vmlinuz" "$root$modules/vmlinuz"
-echo 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 ro' >"$root/etc/kernel/cmdline"
+echo 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 systemd.log_target=console systemd.show_status=no ro' >"$root/etc/kernel/cmdline"
 cli=("$platform/secboot/aurora-secboot" --root "$root")
 "${cli[@]}" keys create
 keys=$root/var/lib/aurora/secboot/keys
@@ -76,15 +104,13 @@ publish() {
 }
 publish
 fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
-cpu=(-cpu max -accel tcg)
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then cpu=(-cpu host -accel kvm); fi
 truncate -s 48M partial.img
 dd if=B.img of=partial.img bs=4096 count=4 conv=notrunc status=none
 boot() {
-    local name=$1 a=$2 b=$3 tree=$4 state=$5 want=$6
+    local name=$1 a=$2 b=$3 tree=$4 state=$5 want=$6 key=${7:-key.img}
     local -a devices=()
     local spec id file access
-    for spec in "root-A:$a" tree-A:A.tree "root-B:$b" "tree-B:$tree" "persistent:$state"; do
+    for spec in "root-A:$a" tree-A:A.tree "root-B:$b" "tree-B:$tree" "persistent:$state" "test-key:$key"; do
         id=${spec%%:*}
         file=${spec#*:}
         [[ $file != absent ]] || continue
@@ -94,33 +120,35 @@ boot() {
                   -device "virtio-blk-pci,drive=$id,serial=$id")
     done
     echo "Boot $name"
-    timeout -k 5s 120s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
-        "${cpu[@]}" -smp 2 -m 1536 -no-user-config -nodefaults -no-reboot \
+    timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        "${cpu[@]}" -smp 2 -m 768 -no-user-config -nodefaults -no-reboot \
         -display none -nic none -serial stdio -monitor none \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
         -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile=vars.json \
         -drive if=none,id=esp,format=raw,readonly=on,file=esp.img \
         -device virtio-blk-pci,drive=esp,bootindex=1 "${devices[@]}" >"$name.log" 2>&1 ||
-        { tail -c 1800 "$name.log"; exit 1; }
+        { tail -c 3400 "$name.log"; exit 1; }
     grep -Fq "PASS EFI guest owner $release" "$name.log"
-    tr -d '\r' <"$name.log" | grep -E '^(REJECT|SKIP|VERIFIED|PASS PID1|REFUSED) ' >"$name.result"
+    tr -d '\r' <"$name.log" | grep -E '^(REJECT|SKIP|VERIFIED|PASS systemd|REFUSED) ' >"$name.result"
     cat "$name.result"
-    diff -u <(printf '%b\n' "$want") "$name.result"
+    diff -u <(printf '%b\n' "$want") "$name.result" || { tail -c 3200 "$name.log"; exit 1; }
 }
-boot baseline A.img absent absent state.img 'SKIP B absent\nVERIFIED A\nPASS PID1 A state=A'
-boot interrupted A.img partial.img B.tree state.img 'REJECT B integrity\nVERIFIED A\nPASS PID1 A state=AA'
-boot upgraded A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AAB'
-boot cold A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AABB'
-boot stale-tree A.img B.img A.tree state.img 'REJECT B integrity\nVERIFIED A\nPASS PID1 A state=AABBA'
+boot baseline A.img absent absent state.img 'SKIP B absent\nVERIFIED A\nPASS systemd A luks2=A'
+boot interrupted A.img partial.img B.tree state.img 'REJECT B integrity\nVERIFIED A\nPASS systemd A luks2=AA'
+boot upgraded A.img B.img B.tree state.img 'VERIFIED B\nPASS systemd B luks2=AAB'
+boot cold A.img B.img B.tree state.img 'VERIFIED B\nPASS systemd B luks2=AABB'
+boot stale-tree A.img B.img A.tree state.img 'REJECT B integrity\nVERIFIED A\nPASS systemd A luks2=AABBA'
 boot neither partial.img partial.img B.tree state.img 'REJECT B integrity\nREJECT A integrity\nREFUSED no verified system'
 boot missing-state A.img B.img B.tree absent 'REFUSED missing writable state'
 boot wrong-state A.img B.img B.tree other.img 'REFUSED wrong state'
-boot recovered A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AABBAB'
+boot no-key A.img B.img B.tree state.img 'REFUSED missing key' absent
+boot wrong-key A.img B.img B.tree state.img 'VERIFIED B\nREFUSED state unlock failed' other-key.img
+boot recovered A.img B.img B.tree state.img 'VERIFIED B\nPASS systemd B luks2=AABBAB'
 # Sign a second UKI that no longer authorizes A. This checks the allowlist
 # inside that UKI, not protection against replay of the first signed UKI.
 grep '^B ' initrd/etc/roots >only-b
 mv only-b initrd/etc/roots
 publish
 boot retired A.img partial.img B.tree state.img 'REJECT B integrity\nREFUSED no verified system'
-boot final A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AABBABB'
-echo 'PASS signed system rollback and persistent data'
+boot final A.img B.img B.tree state.img 'VERIFIED B\nPASS systemd B luks2=AABBABB'
+echo 'PASS signed system rollback and encrypted persistent data'

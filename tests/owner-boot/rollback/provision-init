@@ -1,0 +1,27 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Separate provisioning guest. This script is never part of a signed UKI.
+set -eu
+[[ $$ == 1 ]] || exit 1
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs tmpfs /run
+exec </dev/console >/dev/console 2>&1
+grep -qw aurora_disposable_setup=1 /proc/cmdline
+modprobe virtio_pci
+modprobe dm_crypt
+[[ $(< /sys/block/vda/serial) == setup-state && $(< /sys/block/vda/size) == 131072 ]]
+[[ $(< /sys/block/vdb/serial) == test-key && $(< /sys/block/vdb/size) == 1 && $(< /sys/block/vdb/ro) == 1 ]]
+[[ $(cryptsetup luksUUID /dev/vda) == "$(< /etc/state.uuid)" ]]
+cryptsetup open --type luks2 --key-file /dev/vdb /dev/vda disposable
+[[ $(< /sys/block/dm-0/dm/name) == disposable ]]
+mkfs.ext4 -q /dev/dm-0
+mount -t ext4 /dev/dm-0 /sysroot
+mkdir /sysroot/home
+: >/sysroot/history
+umount /sysroot
+cryptsetup close disposable
+echo 'PASS initialized LUKS2 guest data'
+systemctl --force --force poweroff
