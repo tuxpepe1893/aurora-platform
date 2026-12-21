@@ -12,17 +12,15 @@ if (echo test >/etc/unexpected-write) 2>/dev/null; then exit 1; fi
 if [[ -e /etc/state.uuid ]]; then
     grep -qx root /sys/block/dm-0/dm/name
     [[ $(< /run/checked-root) == "$slot" ]]
-    [[ $(< /sys/block/vdc/serial) == persistent && $(< /sys/block/vdc/ro) == 0 ]]
-    [[ $(< /sys/block/vdd/serial) == test-key && $(< /sys/block/vdd/ro) == 1 ]]
-    [[ $(< /sys/block/vdd/size) == 1 ]]
-    [[ $(blkid -s UUID -o value /dev/vdc) == "$(< /etc/state.uuid)" ]]
-    cryptsetup open --type luks2 --key-file /dev/vdd /dev/vdc persistent
+    [[ $(< /run/checked-state) == "$slot" ]]
 else
     grep -qx system /sys/block/dm-0/dm/name
 fi
 grep -qx persistent /sys/block/dm-1/dm/name
 grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
-mount -t ext4 -o rw,nodev,nosuid,noexec /dev/dm-1 /var
+if [[ ! -e /etc/state.uuid ]]; then
+    mount -t ext4 -o rw,nodev,nosuid,noexec /dev/dm-1 /var
+fi
 # Both /dev/mapper/persistent and /dev/dm-1 describe the same kernel device.
 dev=$(< /sys/block/dm-1/dev)
 grep -Eq "^[0-9]+ [0-9]+ $dev / /var rw,nosuid,nodev,noexec[, ]" /proc/self/mountinfo

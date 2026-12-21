@@ -44,10 +44,13 @@ dd if=A.tree of=stale.gpt bs=1M seek=49 conv=notrunc status=none
 # A valid A data/tree pair, still addressed by the B GPT identifiers.
 cp stale.gpt previous-pair.gpt
 dd if=A.img of=previous-pair.gpt bs=1M seek=1 conv=notrunc status=none
+# Keep the same test key so that only the signed state UUID distinguishes it.
+truncate -s 64M foreign.img
+cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img foreign.img
 boot_dracut() {
     local name=$1 slot=$2 disk=$3 expected=$4
-    local before
-    before=$(sha256sum state.img)
+    local before state=${5:-state.img}
+    before=$(sha256sum state.img foreign.img)
     echo "Boot $name"
     mcopy -o -i esp.img "$root/$slot.efi" ::/EFI/BOOT/BOOTAA64.EFI
     cp vars.json active.json
@@ -60,7 +63,7 @@ boot_dracut() {
         -device virtio-blk-pci,drive=esp,serial=guest-esp,bootindex=1 \
         -drive "if=none,id=system,format=raw,file=$disk.gpt,readonly=on" \
         -device virtio-blk-pci,drive=system,serial=verified-root \
-        -drive if=none,id=data,format=raw,file=state.img \
+        -drive "if=none,id=data,format=raw,file=$state" \
         -device virtio-blk-pci,drive=data,serial=persistent \
         -drive if=none,id=guestkey,format=raw,file=key.img,readonly=on \
         -device virtio-blk-pci,drive=guestkey,serial=test-key >"$name.log" 2>&1 ||
@@ -68,15 +71,16 @@ boot_dracut() {
     tr -d '\r' <"$name.log" | grep -E '^(DRACUT|PASS systemd) ' >"$name.result" || true
     cat "$name.result"
     if [[ $expected == *refused* ]]; then
-        [[ $(sha256sum state.img) == "$before" ]]
-        if grep -Eq 'Switching root|DRACUT verified|PASS systemd' "$name.log"; then exit 1; fi
+        [[ $(sha256sum state.img foreign.img) == "$before" ]]
+        if grep -Eq 'Switching root|DRACUT opening|DRACUT mounted|PASS systemd' "$name.log"; then exit 1; fi
     fi
     diff -u <(printf 'DRACUT generated %s secure-boot=1\n%b\n' "$slot" "$expected") "$name.result" ||
         { tail -c 3200 "$name.log"; exit 1; }
 }
-boot_dracut first A A 'DRACUT verified A\nPASS systemd A luks2=A'
-boot_dracut updated B B 'DRACUT verified B\nPASS systemd B luks2=AB'
+boot_dracut first A A 'DRACUT verified A\nDRACUT opening A state\nDRACUT mounted A luks2\nPASS systemd A luks2=A'
+boot_dracut updated B B 'DRACUT verified B\nDRACUT opening B state\nDRACUT mounted B luks2\nPASS systemd B luks2=AB'
 boot_dracut rejected B damaged 'DRACUT refused B integrity'
 boot_dracut metadata B stale 'DRACUT refused B integrity'
 boot_dracut pair B previous-pair 'DRACUT refused B root-hash'
-boot_dracut previous A A 'DRACUT verified A\nPASS systemd A luks2=ABA'
+boot_dracut wrong-volume B B 'DRACUT verified B\nDRACUT refused B state-uuid' foreign.img
+boot_dracut previous A A 'DRACUT verified A\nDRACUT opening A state\nDRACUT mounted A luks2\nPASS systemd A luks2=ABA'

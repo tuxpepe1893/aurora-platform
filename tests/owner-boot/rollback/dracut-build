@@ -10,7 +10,7 @@ echo 'root:x:0:' >/etc/group
 dracut --no-hostonly --no-hostonly-cmdline --no-kernel --no-compress \
     --conf /dev/null --confdir /etc/dracut.conf.d \
     --modules 'systemd systemd-initrd systemd-veritysetup systemd-modules-load dracut-systemd base initqueue rootfs-block' \
-    --install 'bash dmsetup grep od readlink cat' /tmp/base.img
+    --install 'bash dmsetup grep od readlink cat cryptsetup blkid' /tmp/base.img
 cd /out
 lsinitrd --unpack /tmp/base.img
 test -x usr/lib/systemd/system-generators/systemd-veritysetup-generator
@@ -56,3 +56,23 @@ StandardOutput=tty
 StandardError=tty
 TTYPath=/dev/console
 UNIT
+# The signed root supplies the /var mount. Unlock it just before systemd
+# reads that fstab, then verify the mount before leaving the initramfs.
+install -m755 /test/dracut-state usr/libexec/verify-guest-state
+mkdir -p "$units/initrd-parse-etc.service.d" "$units/initrd-switch-root.service.d"
+cat >"$units/initrd-parse-etc.service.d/unlock.conf" <<'CONF'
+[Unit]
+Requires=dev-vdc.device dev-vdd.device
+After=dev-vdc.device dev-vdd.device
+FailureAction=poweroff-force
+
+[Service]
+ExecStartPre=/usr/libexec/verify-guest-state unlock
+CONF
+cat >"$units/initrd-switch-root.service.d/check.conf" <<'CONF'
+[Unit]
+FailureAction=poweroff-force
+
+[Service]
+ExecStartPre=/usr/libexec/verify-guest-state mounted
+CONF

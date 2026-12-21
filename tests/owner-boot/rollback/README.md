@@ -166,9 +166,11 @@ A guest-only pre-start check runs on the generated verity service.
 It verifies the entire data area before the service creates the mapping.
 This ordering keeps udev from probing a damaged filesystem first. A
 second check verifies the active mapping's devices, size, hash and status
-before the root mount. After the switch, a systemd service verifies the
-read-only root, unlocks a separate LUKS2 volume using a disposable
-virtual key disk, and checks the shared home marker.
+before the root mount. The initramfs reads the expected state UUID from
+the verified root before opening LUKS2 with a disposable virtual key disk.
+The verified root's fstab requests an early [x-initrd.mount](https://www.freedesktop.org/software/systemd/man/latest/systemd.mount.html)
+for /var. The test checks its device and options before the switch and
+again from the running system, then checks the shared home marker.
 
 | Selected UKI and disk | Expected outcome |
 |---|---|
@@ -177,9 +179,11 @@ virtual key disk, and checks the shared home marker.
 | B with damage in the final data block | Stop on an integrity error before mapping. |
 | B with A's verity tree | Stop on an integrity error before mapping. |
 | B with both A partitions under B's partition IDs | Reject the valid older pair against B's signed root hash. |
+| B with another LUKS2 disk using the same key | Refuse the unexpected UUID before attempting to unlock it. |
 | A with its original disk | Read the marker and extend the history to ABA. |
 
-Each refusal must leave the encrypted disk byte-for-byte unchanged.
+Each refusal must leave both encrypted disks byte-for-byte unchanged.
+The UUID checks volume selection. It cannot authenticate mutable data.
 The harness selects the UKI and GPT disk and resets the guest firmware
 variables for each start. The last case models manual recovery.
 Automatic fallback is covered separately by the counted experiment.

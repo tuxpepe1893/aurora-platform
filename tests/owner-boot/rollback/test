@@ -87,7 +87,7 @@ fi
 if [[ $dracut_mode == yes ]]; then
     ln -s /usr/lib/systemd/systemd system/usr/sbin/init
     ln -s rollback.target system/usr/lib/systemd/system/default.target
-    "$install_tool" -D "$work/system" -l -a cryptsetup blkid
+    echo '/dev/mapper/persistent /var ext4 rw,nosuid,nodev,noexec,x-initrd.mount 0 0' >system/etc/fstab
     cp initrd/etc/state.uuid system/etc/
 fi
 for slot in B A; do
