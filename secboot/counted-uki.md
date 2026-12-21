@@ -99,3 +99,14 @@ The changing filenames are availability state. They do not authenticate a minimu
 release version. These experiments cover an initramfs with verified `/usr`.
 Physical power loss during FAT writes, an installed distribution, rollback
 protection and the Mac firmware path remain untested.
+
+## Automated recovery experiment
+
+The [two-kernel dracut test](../tests/owner-boot/rollback/README.md#counted-boots-with-fedora-dracut)
+adds one-shot trials and a guest policy for recovery after confirmation.
+The signed candidate identifies the exact predecessor it may select.
+After a verified integrity failure the guest checks that predecessor,
+marks the confirmed candidate exhausted and restarts. A different
+predecessor, a retired predecessor or two damaged systems must stop.
+This extends the earlier experiment above. The installed direct UKI
+path remains unchanged.

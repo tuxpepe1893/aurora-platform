@@ -1,0 +1,41 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# A signed UKI and an actual Fedora dracut initramfs with the stock
+# systemd verity generator. All drives are private temporary files.
+: "${work:?}" "${here:?}" "${verity:?}" "${root:?}"
+[[ $work == /tmp/aurora-rollback.* && $PWD == "$work" && $EUID != 0 ]]
+mkdir early
+bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin \
+    --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /sys --tmpfs /tmp --tmpfs /var --tmpfs /etc \
+    --ro-bind "$verity" /tools/veritysetup --ro-bind /etc/os-release /etc/os-release --ro-bind "$here" /test --bind "$work/early" /out \
+    --clearenv --setenv PATH /usr/bin:/usr/sbin:/bin:/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+    /bin/bash /test/dracut-build
+make_disk() {
+    local slot=$1 hash left right
+    hash=$(<"$slot.hash")
+    [[ $hash =~ ^[a-f0-9]{64}$ ]]
+    left=${hash:0:8}-${hash:8:4}-${hash:12:4}-${hash:16:4}-${hash:20:12}
+    right=${hash:32:8}-${hash:40:4}-${hash:44:4}-${hash:48:4}-${hash:52:12}
+    truncate -s 54M "$slot.gpt"
+    sfdisk --quiet --no-reread --no-tell-kernel "$slot.gpt" <<LAYOUT
+label: gpt
+start=2048, size=98304, type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, uuid=$left
+start=100352, size=8192, type=DF3300CE-D69F-4C92-978C-9BFB0F38D820, uuid=$right
+LAYOUT
+    [[ $(stat -c %s "$slot.img") == 50331648 && $(stat -c %s "$slot.tree") -lt 4194304 ]]
+    dd if="$slot.img" of="$slot.gpt" bs=1M seek=1 conv=notrunc status=none
+    dd if="$slot.tree" of="$slot.gpt" bs=1M seek=49 conv=notrunc status=none
+    printf '%s %s %s %s\n' "$slot" "$hash" "$left" "$right" >"$slot.expected"
+}
+dracut_kernel_image() {
+    local slot=$1 kernel=$2 extra=${3:-} hash
+    hash=$(<"$slot.hash")
+    cp "$slot.expected" early/etc/expected-root
+    printf '%s\n' "$kernel" >early/etc/expected-kernel
+    (cd early && find . -print0 | cpio --quiet --null -o -H newc --owner=0:0 | gzip -1) >"$root/boot/initramfs-$kernel.img"
+    printf 'console=ttyAMA0 loglevel=3 aurora_efi_guest=1 systemd.log_target=console systemd.log_level=warning systemd.show_status=no root=/dev/mapper/root ro roothash=%s rootfstype=ext4 rootflags=noload rd.timeout=25%s\n' "$hash" "$extra" >"$root/etc/kernel/cmdline"
+}
+make_disk A
+make_disk B

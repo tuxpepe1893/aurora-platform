@@ -15,6 +15,9 @@ read -r slot hash left right </etc/expected-root
 [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
 grep -qw "roothash=$hash" /proc/cmdline
 sectors=98304
+if [[ -f /etc/expected-kernel ]]; then
+    [[ $(< /proc/sys/kernel/osrelease) == "$(< /etc/expected-kernel)" ]]
+fi
 if [[ -f /etc/guest-desktop ]]; then
     [[ $(< /proc/sys/kernel/osrelease) == "$(< /etc/guest-desktop)" ]]
     grep -qw enforcing=1 /proc/cmdline
@@ -30,6 +33,15 @@ if [[ ${1:-} == precheck ]]; then
     exec >/dev/console 2>&1
     [[ ! -e /dev/mapper/root && ! -e /sysroot/etc/slot ]]
     printf '\nDRACUT generated %s secure-boot=1\n' "$slot"
+    if [[ -f /etc/counted-init ]]; then
+        stop_guest() {
+            echo "REFUSED $1"
+            exit 1
+        }
+        # shellcheck source=counted-init
+        source /etc/counted-init
+        check_loader precheck
+    fi
     if veritysetup verify "$data" "$tree" "$hash" >/run/verity-check 2>&1; then
         exit 0
     else
@@ -45,6 +57,9 @@ if [[ ${1:-} == precheck ]]; then
         exit "$rc"
     fi
     printf '\nDRACUT refused %s %s\n' "$slot" "$reason"
+    if [[ -f /etc/counted-init ]]; then
+        recover_counted "$slot"
+    fi
     exit 1
 fi
 [[ -b /dev/mapper/root && ! -e /sysroot/etc/slot ]]

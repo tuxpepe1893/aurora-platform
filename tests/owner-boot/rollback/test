@@ -8,7 +8,8 @@ dracut_mode=no
 if [[ ${1:-} == --dracut ]]; then
     dracut_mode=yes
     shift
-elif [[ ${1:-} == --counted ]]; then
+fi
+if [[ ${1:-} == --counted ]]; then
     [[ $# -ge 2 ]] || exit 2
     second=$(realpath -e "$2")
     [[ $second == */usr/lib/modules/"${second##*/}" && -f $second/vmlinuz ]]
@@ -125,6 +126,10 @@ fi
     --add-db "$owner" "$keys/db.crt" --secure-boot --output-json vars.json
 unset PYTHONPATH
 fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
+if [[ $dracut_mode == yes ]]; then
+    # shellcheck source=dracut-images
+    source "$here/dracut-images"
+fi
 if [[ -n $second ]]; then
     # shellcheck source=counted-cases
     source "$here/counted-cases"

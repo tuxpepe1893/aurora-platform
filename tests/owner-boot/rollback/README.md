@@ -190,3 +190,32 @@ Automatic fallback is covered separately by the counted experiment.
 The guest contains neither a desktop nor a production key delivery
 service. It does not test installed Apple firmware, the Aurora Btrfs
 layout, revocation of older signed UKIs or a change to host boot policy.
+
+## Counted boots with Fedora dracut
+
+Use both sets of dependencies above. Supply the candidate kernel and
+module directory as in the counted test. Allow 3 GiB of temporary space.
+
+```sh
+tests/owner-boot/rollback/test --dracut --counted "$CANDIDATE_MODULES"
+```
+
+This runs the counted test with the signed dracut initramfs for each
+kernel and both read-only GPT disks attached. The guest validates the
+running release, EFI selection and attempt count before scanning all
+data blocks. On a verity error in B it restarts into the approved A
+without opening encrypted data in B. A late service failure deliberately
+happens after the encrypted mount. The failed trial stays spent and A
+starts inside the same QEMU process. Only a successful health check
+can mark the trial good.
+
+Two additional cases bring this run to 16 cases and 21 kernel starts
+plus provisioning. Conflicting confirmed and exhausted B entries must
+stop before root activation. An unexpected encrypted disk with the
+right key must stop before unlock. Both leave the presented encrypted
+volume unchanged. The final history is still `AAAABBAAAB`.
+
+The experiment uses a writable guest ESP and a signed systemd-boot.
+Aurora's [direct UKI path](../../../secboot/README.md) does not install
+this loader. Neither the guest's recovery policy after confirmation
+nor its writable EFI state provides rollback protection on a Mac.

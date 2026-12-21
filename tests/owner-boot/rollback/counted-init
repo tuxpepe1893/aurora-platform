@@ -2,16 +2,26 @@
 # SPDX-License-Identifier: MIT
 # Sourced only by the signed test UKIs. The fixture has one fixed-size,
 # writable, virtual FAT volume. No production EFI paths are used.
-mount_approved_pair() {
-    [[ -f /etc/approved-a.sha256 ]] || stop_guest 'prior system retired'
+mount_counted_esp() {
     mkdir -p /efi
     mount -t vfat -o ro,nosuid,nodev,noexec,iocharset=utf8 "/dev/$1" /efi
+}
+
+mount_approved_pair() {
+    [[ -f /etc/approved-a.sha256 ]] || stop_guest 'prior system retired'
+    mount_counted_esp "$1"
     sha256sum --check --quiet /etc/approved-a.sha256 || stop_guest 'fallback UKI mismatch'
 }
 
 check_loader() {
     local node esp="" count=0 selected id slot path
-    [[ $$ == 1 ]] || stop_guest "test requires init"
+    # The direct guest calls from PID 1. The dracut guest calls before
+    # root activation, from the signed initrd's verity service.
+    if [[ $$ != 1 ]]; then
+        [[ $(< /proc/1/comm) == systemd && -f /etc/initrd-release &&
+            $0 == /usr/libexec/verify-guest && ${1:-} == precheck ]] ||
+            stop_guest 'test requires guest init'
+    fi
     grep -qw aurora_counted_guest=1 /proc/cmdline
     for node in /sys/block/vd*; do
         [[ -r $node/serial && $(<"$node/serial") == counted-esp ]] || continue
@@ -43,6 +53,12 @@ check_loader() {
         printf '[Unit]\nFailureAction=reboot-force\n' >/run/systemd/system/rollback-check.service.d/trial.conf
         : >/run/counted-trial
         echo 'COUNTED attempting B'
+    elif [[ $slot == B ]]; then
+        # A missing counter alone does not establish a confirmed system.
+        mount_counted_esp "$esp"
+        [[ -f /efi/EFI/Linux/aurora-2.efi && ! -e /efi/EFI/Linux/aurora-2+0-1.efi &&
+            ! -e /efi/EFI/Linux/aurora-2+1.efi ]] || stop_guest 'inconsistent ESP state'
+        umount /efi
     fi
 }
 
