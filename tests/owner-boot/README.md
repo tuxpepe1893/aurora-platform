@@ -65,13 +65,35 @@ and module tree. The standalone test selects the kernel under
 The standalone test starts at EDK II and skips the package, Stage 2
 and trial checks.
 
+## ARM64 continuous integration
+
+The [owner-boot workflow](../../.github/workflows/owner-boot.yml) runs
+the standalone EFI test when the signing tools, owner boot tests or workflow
+change. It exercises the verified root, interrupted copy and other signer.
+It skips the integrated package, desktop and rollback tests. The Fedora 45
+container downloads and verifies matching Fedora kernel RPMs at build
+time. It uses software emulation even when KVM is available.
+The runner mounts the checkout read-only, disables container networking
+and keeps the test keys, guest images and firmware variables in tmpfs.
+
+Run these commands from the repository root on an ARM64 Docker host.
+
+```sh
+docker build -t owner-boot - < tests/owner-boot/Dockerfile
+docker run --rm --read-only --network none --user 65534:65534 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=2g,mode=1777 \
+  -v "$PWD:/src:ro" -w /src owner-boot
+```
+
 ## Optional guest boot
 
 The integrated `verify-boot-offline.py --efi-guest` path defaults to KVM,
 also selectable with `--kvm`. Pass `--tcg` for software emulation without
-KVM. Both modes need QEMU with the UEFI variable service,
-Fedora EDK II qemuvars firmware, python3-virt-firmware, mtools, dosfstools
-and dracut-install. If python3-virt-firmware was extracted privately, add
+KVM. Both modes need QEMU with the UEFI variable service (Fedora package
+`qemu-device-uefi-vars`), Fedora EDK II qemuvars firmware,
+python3-virt-firmware, mtools, dosfstools and dracut-install.
+If python3-virt-firmware was extracted privately, add
 `--firmware-tools` with that RPM's extraction directory. The test kernel
 must support QEMU virt, PL011 console, EFI, efivarfs, initramfs, securityfs,
 lockdown, module signatures and the kexec restriction.
