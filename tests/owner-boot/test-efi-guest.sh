@@ -23,21 +23,38 @@ fi
 unset PYTHONPATH
 boot_guest() {
     local image=$1 name=$2 duration=$3 rc=0
+    local -a disks=()
+    if [[ -f system.hash ]]; then
+        local data=system.img
+        if [[ $name == interrupted ]]; then data=interrupted.img; fi
+        disks=(-drive "if=none,id=data,format=raw,readonly=on,file=$data"
+               -device 'virtio-blk-pci,drive=data,serial=aurora-data'
+               -drive 'if=none,id=hash,format=raw,readonly=on,file=system.verity'
+               -device 'virtio-blk-pci,drive=hash,serial=aurora-hash')
+    fi
     cp initial.json "$name.json"
-    mkfs.fat -C -F 32 "$name.img" 196608 >/dev/null
-    mmd -i "$name.img" ::/EFI ::/EFI/BOOT
-    mcopy -i "$name.img" "$image" ::/EFI/BOOT/BOOTAA64.EFI
+    mkfs.fat -C -F 32 "$name-esp.img" 196608 >/dev/null
+    mmd -i "$name-esp.img" ::/EFI ::/EFI/BOOT
+    mcopy -i "$name-esp.img" "$image" ::/EFI/BOOT/BOOTAA64.EFI
     timeout --kill-after=5s "$duration" qemu-system-aarch64 \
         -machine virt,acpi=off,gic-version=3 -cpu host -accel kvm -smp 2 -m 1536 \
         -no-user-config -nodefaults -no-reboot -display none -nic none -serial stdio -monitor none \
         -drive if=pflash,unit=0,format=raw,readonly=on,file="$fw" \
         -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile="$name.json" \
-        -drive if=none,id=esp,format=raw,snapshot=on,file="$name.img" \
-        -device virtio-blk-pci,drive=esp,bootindex=1 > "$name.log" 2>&1 || rc=$?
+        -drive if=none,id=esp,format=raw,snapshot=on,file="$name-esp.img" \
+        -device virtio-blk-pci,drive=esp,bootindex=1 "${disks[@]}" > "$name.log" 2>&1 || rc=$?
     tail -c 1250 "$name.log"
     if [[ $name == owner ]]; then
         [[ $rc == 0 ]]
-        grep -Fq "PASS EFI guest $2 $release" "$name.log"
+        grep -Fq "PASS EFI guest owner $release" "$name.log"
+        if [[ -f system.hash ]]; then
+            grep -Fq "PASS verity root $release read-only ext4 reached PID 1" "$name.log"
+        fi
+    elif [[ $name == interrupted ]]; then
+        [[ $rc == 0 ]]
+        grep -Fq "PASS EFI guest owner $release" "$name.log"
+        grep -Fq 'REFUSED incomplete guest root before mount' "$name.log"
+        if grep -q 'PASS verity root' "$name.log"; then return 1; fi
     else
         [[ $rc == 124 || $rc == 0 ]]
         grep -Eqi 'Security Violation|Access Denied -- rejected probably by Secure Boot' "$name.log"
@@ -49,5 +66,9 @@ boot_guest() {
 }
 release=$2
 boot_guest "$root/boot/efi/EFI/BOOT/BOOTAA64.EFI" owner 100s
+if [[ -f system.hash ]]; then
+    boot_guest "$root/boot/efi/EFI/BOOT/BOOTAA64.EFI" interrupted 100s
+    echo 'PASS signed UKI verified the complete filesystem and refused the interrupted copy'
+fi
 boot_guest "$root/stranger.efi" stranger 20s
 echo 'PASS enforcing UEFI guest accepted the owner UKI and refused the other signer'

@@ -38,7 +38,7 @@ PUBLIC = 'var/lib/aurora/secboot/keys/stage2.pub'
 SIGNER = 'usr/share/aura/tools/secboot_sign.py'
 
 
-def prepare(work, fixtures, release, packages, kernel, guest):
+def prepare(work, fixtures, release, packages, kernel, guest, verity):
     runner = PLATFORM
     if packages:
         runner = work / 'runner'
@@ -60,6 +60,9 @@ def prepare(work, fixtures, release, packages, kernel, guest):
                         'bash', 'mount', 'grep', 'od', 'uname', 'systemctl'], check=True)
         shutil.copyfile(Path(__file__).with_name('efi-guest-init'), payload / 'init')
         (payload / 'init').chmod(0o755)
+        if verity:
+            helper = Path(__file__).with_name('make-verified-root.sh')
+            subprocess.run(['bash', helper, payload, verity], check=True)
         files = subprocess.check_output(['find', '.', '-print0'], cwd=payload)
         with initrd.open('wb') as out:
             subprocess.run(['cpio', '--null', '-o', '--format=newc'], input=files,
@@ -67,8 +70,12 @@ def prepare(work, fixtures, release, packages, kernel, guest):
     else:
         with initrd.open('wb') as out:
             subprocess.run(['cpio', '-o', '--format=newc'], input=b'', stdout=out, check=True)
-    subprocess.run([runner / 'tests/secboot-roundtrip', kernel,
-                    initrd, release, work / 'roundtrip'] + (['--efi-guest'] if guest else []), check=True)
+    command = [runner / 'tests/secboot-roundtrip', kernel, initrd, release, work / 'roundtrip']
+    if guest:
+        command.append('--efi-guest')
+    if verity:
+        command.append((work / 'system.hash').read_text().strip())
+    subprocess.run(command, check=True)
     root = work / 'roundtrip/root'
     if packages:
         fixtures.mkdir()
@@ -266,6 +273,7 @@ def main():
     parser.add_argument('--kernel', type=Path, help='arm64 kernel image, requires --release')
     parser.add_argument('--release', help='kernel release matching --kernel')
     parser.add_argument('--efi-guest', action='store_true', help='also boot the UKI in isolated EDK II')
+    parser.add_argument('--veritysetup', type=Path, help='also test a separate verified root in the EFI guest')
     parser.add_argument('--firmware-tools', type=Path, help='optional extracted python3-virt-firmware RPM root')
     parser.add_argument('--dtb', type=Path)
     parser.add_argument('--rust-library', type=Path, help='host library from test-aura-verifier.sh')
@@ -276,6 +284,8 @@ def main():
         parser.error('use a fixture directory or --packages')
     if args.efi_guest and not args.packages:
         parser.error('--efi-guest requires --packages')
+    if args.veritysetup and (not args.efi_guest or args.kernel):
+        parser.error('--veritysetup requires --efi-guest and the installed kernel with matching modules')
     if bool(args.kernel) != bool(args.release):
         parser.error('use --kernel and --release together')
     if args.release and (Path(args.release).name != args.release or args.release in ('.', '..')):
@@ -296,7 +306,8 @@ def main():
         release = args.release or os.uname().release
         fixtures = work / 'trusted' if packages else args.fixtures.resolve()
         kernel = args.kernel.resolve() if args.kernel else Path('/boot/vmlinuz-' + release)
-        root, cli = prepare(work, fixtures, release, packages, kernel, args.efi_guest)
+        verity = args.veritysetup.resolve() if args.veritysetup else None
+        root, cli = prepare(work, fixtures, release, packages, kernel, args.efi_guest, verity)
         tempfile.tempdir = str(root)
         case = TrialTests()
         case.setUp()

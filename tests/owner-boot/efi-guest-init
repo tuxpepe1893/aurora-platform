@@ -18,4 +18,36 @@ grep -Fq '[integrity]' /sys/kernel/security/lockdown
 grep -q '^Y' /sys/module/module/parameters/sig_enforce
 grep -q '^1' /proc/sys/kernel/kexec_load_disabled
 echo "PASS EFI guest owner $(uname -r) secure-boot=1 lockdown=integrity module-signature=required kexec-load=disabled"
+if grep -qw aurora_verity_guest=1 /proc/cmdline; then
+    digests=()
+    read -r -a tokens </proc/cmdline
+    for token in "${tokens[@]}"; do
+        if [[ $token == roothash=* ]]; then digests+=("${token#roothash=}"); fi
+    done
+    [[ ${#digests[@]} == 1 && ${digests[0]} =~ ^[a-f0-9]{64}$ ]]
+    modprobe virtio_pci
+    modprobe dm_verity
+    data='' tree=''
+    for sys in /sys/block/vd*; do
+        [[ -r "$sys/serial" ]] || continue
+        case $(<"$sys/serial") in
+            aurora-data) data=${sys##*/} ;;
+            aurora-hash) tree=${sys##*/} ;;
+        esac
+    done
+    [[ -n $data && -n $tree && $(<"/sys/block/$data/ro") == 1 && $(<"/sys/block/$tree/ro") == 1 ]]
+    [[ $(<"/sys/block/$data/size") == 98304 ]]
+    # All table parameters come from this signed initramfs and UKI cmdline.
+    table="0 98304 verity 1 /dev/$data /dev/$tree 4096 4096 12288 0 sha256 ${digests[0]} -"
+    dmsetup create aurora-guest-root --readonly --noudevsync --table "$table"
+    if ! dd if=/dev/dm-0 of=/dev/null bs=4096 status=none; then
+        dmsetup status aurora-guest-root | grep -Eq 'verity C'
+        echo 'REFUSED incomplete guest root before mount'
+        systemctl --force --force poweroff
+        exit 1
+    fi
+    dmsetup status aurora-guest-root | grep -Eq 'verity V'
+    mount -t ext4 -o ro,noload /dev/dm-0 /sysroot
+    exec switch_root /sysroot /sbin/init
+fi
 systemctl --force --force poweroff

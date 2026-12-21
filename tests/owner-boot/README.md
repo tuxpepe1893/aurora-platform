@@ -11,9 +11,9 @@ Check out the matching `aurora-platform`, `fedora-aurora`, `aura` and
 `aurora-installer` trees as siblings. Use a build of the Fedora test packages
 with owner-template support. The components tested together are
 
-- aura and aura-owner-stage2 1.0.0~b23-5
+- aura and aura-owner-stage2 1.0.0~b23-6
 - uboot-aurora 2026.07-34
-- aurora-secboot 0.1.13-22
+- aurora-secboot 0.1.13-23
 - update-aura 20261124-33
 
 Extract only those five binary RPMs in a new directory using
@@ -62,3 +62,35 @@ for a different signer. A timeout alone cannot pass that check.
 The guest starts at EDK II. This does not boot Apple firmware, Aura or
 the Apple U-Boot target, verify a production initramfs, or establish that
 Recovery, Secure Enclave unlock or hardware rollback works on any Mac.
+
+## Verified test root
+
+The optional root test adds a separate read-only filesystem to the guest.
+It needs the running Fedora AArch64 kernel's signed virtio-pci, dm-verity
+and dependent modules, ext4 support, mkfs.ext4, veritysetup, dmsetup and
+switch_root. Run on an AArch64 KVM host. Use a trusted veritysetup binary.
+The example uses the installed command. An absolute path to a separately
+extracted RPM binary works as well.
+
+```sh
+/usr/bin/python3 -B tests/owner-boot/verify-boot-offline.py --packages "$PKGROOT" \
+    --efi-guest --veritysetup /usr/bin/veritysetup
+```
+
+This mode is restricted to the installed image and matching modules.
+It constructs a disposable 48 MiB ext4 filesystem and a separate hash tree
+using regular files in the private test root. The signed UKI includes the
+root digest in its command line. Its initramfs fixes the table parameters,
+loads signed modules and resolves only the guest disks by serial. The host
+does not create a loop device, mapping or mount.
+
+The guest reads every protected block and requires a verified status before
+mounting ext4 read-only. It switches to the filesystem and checks that its
+own PID 1 started. A second start uses the same signed UKI and hash tree
+with an incomplete filesystem of the same size. The test requires a dm-verity
+corruption report and refusal before the mount. The separate EFI signer
+refusal check still runs.
+
+This small fixture does not migrate a writable Fedora install, verify the
+user's files, provide an updater for two system slots or establish rollback
+policy for deployment.
