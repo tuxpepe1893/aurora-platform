@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Check the local session in an offline desktop fixture
+ConditionKernelCommandLine=aurora_efi_guest=1
+After=systemd-user-sessions.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/desktop-check
+
+[Install]
+WantedBy=multi-user.target
