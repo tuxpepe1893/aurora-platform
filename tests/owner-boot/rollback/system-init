@@ -1,21 +1,30 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Minimal PID 1 in each immutable root. State is disposable guest data only.
+# Executed by systemd from the verified system image.
 set -eu
-[[ $$ == 1 && $1 =~ ^vd[a-z]+$ ]]
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+[[ $(< /proc/1/comm) == systemd ]]
 slot=$(< /etc/slot)
 grep -Eq '^/dev/dm-0 / ext4 ro[, ]' /proc/mounts
 grep -qx system /sys/block/dm-0/dm/name
 [[ $(< /sys/block/dm-0/ro) == 1 ]]
 if (echo test >/etc/unexpected-write) 2>/dev/null; then exit 1; fi
-mount -t ext4 -o rw,nodev,nosuid,noexec "/dev/$1" /var
-grep -Eq "^/dev/$1 /var ext4 rw,nosuid,nodev,noexec[, ]" /proc/mounts
-# Only the test data lives here. Never source or execute this file.
-[[ -f /var/history && ! -L /var/history ]]
+grep -qx persistent /sys/block/dm-1/dm/name
+grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
+mount -t ext4 -o rw,nodev,nosuid,noexec /dev/dm-1 /var
+# Both /dev/mapper/persistent and /dev/dm-1 describe the same kernel device.
+dev=$(< /sys/block/dm-1/dev)
+grep -Eq "^[0-9]+ [0-9]+ $dev / /var rw,nosuid,nodev,noexec[, ]" /proc/self/mountinfo
+[[ -f /var/history && ! -L /var/history && -d /home && /home -ef /var/home ]]
 printf '%s' "$slot" >>/var/history
 history=$(< /var/history)
 [[ $history =~ ^[AB]+$ ]]
+if [[ $history == A ]]; then
+    echo first-boot >/home/marker
+else
+    grep -qx first-boot /home/marker
+fi
+sync
 umount /var
-echo "PASS PID1 $slot state=$history"
+echo "PASS systemd $slot luks2=$history"
 systemctl --force --force poweroff
