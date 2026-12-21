@@ -16,6 +16,17 @@ mount -t ext4 -o rw,nodev,nosuid,noexec /dev/dm-1 /var
 dev=$(< /sys/block/dm-1/dev)
 grep -Eq "^[0-9]+ [0-9]+ $dev / /var rw,nosuid,nodev,noexec[, ]" /proc/self/mountinfo
 [[ -f /var/history && ! -L /var/history && -d /home && /home -ef /var/home ]]
+# The extra read-only disk requests a real service failure. Verify the
+# existing home before failing and leave the history and trial uncommitted.
+if [[ $slot == B && -f /run/trial/device ]]; then
+    for node in /sys/block/vd*; do
+        [[ -r $node/serial && $(<"$node/serial") == fail-health ]] || continue
+        grep -qx first-boot /home/marker
+        umount /var
+        echo 'TRIAL health-failure'
+        exit 1
+    done
+fi
 printf '%s' "$slot" >>/var/history
 history=$(< /var/history)
 [[ $history =~ ^[AB]+$ ]]
@@ -26,5 +37,8 @@ else
 fi
 sync
 umount /var
+if [[ $slot == B && -f /run/trial/device ]]; then
+    /usr/libexec/trial-commit
+fi
 echo "PASS systemd $slot luks2=$history"
 systemctl --force --force poweroff

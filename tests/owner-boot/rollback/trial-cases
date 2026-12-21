@@ -1,0 +1,72 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced by test in its private temporary directory. The third UKI
+# authorizes exactly the same pair as the first, now under a trial policy.
+: "${here:?}" "${install_tool:?}" "${work:?}"
+cp both-roots initrd/etc/roots
+mkdir initrd/etc/trial
+install -m644 "$here/trial-init" initrd/etc/trial-init
+"$install_tool" -D "$work/initrd" -l -a cmp cp mkdir
+generation=$(< /proc/sys/kernel/random/uuid)
+pair="$generation $(< B.hash) $(< A.hash) $(< initrd/etc/state.uuid)"
+for status in armed spent good; do
+    printf '%4096s' "trial-v1 $status $pair" >"initrd/etc/trial/$status"
+done
+publish
+# Host checks every record byte after QEMU exits. No signed image or
+# policy changes between a failed trial and its next boot.
+cp initrd/etc/trial/armed extra.img
+cp extra.img trial.img
+health_boot() {
+    local name=$1 expected=$2 after=$3 fault=${4:-}
+    local record=trial.img a=A.img b=B.img key=key.img
+    case $fault in
+        absent) record=absent ;;
+        broken-a) a=partial.img ;;
+        broken-b) b=partial.img ;;
+        wrong-key) key=other-key.img ;;
+    esac
+    boot "$name" "$a" "$b" B.tree state.img "$expected" "$key" "$record" "$fault"
+    cmp "$after" trial.img
+}
+armed=initrd/etc/trial/armed
+spent=initrd/etc/trial/spent
+good=initrd/etc/trial/good
+history=AABBABB
+fallback() {
+    history+=A
+    health_boot "$1" "TRIAL fallback\nVERIFIED A\nPASS systemd A luks2=$history" "$2" "${3:-}"
+}
+health_boot failed-service 'TRIAL consumed\nVERIFIED B\nTRIAL health-failure' "$spent" fail-health
+fallback after-failure "$spent"
+health_boot no-retry 'TRIAL fallback\nREJECT A integrity\nREFUSED no verified system' "$spent" broken-a
+cp "$armed" trial.img
+health_boot failed-unlock 'TRIAL consumed\nVERIFIED B\nREFUSED state unlock failed' "$spent" wrong-key
+fallback after-unlock "$spent"
+cp "$armed" trial.img
+history+=A
+health_boot failed-image "TRIAL consumed\nREJECT B integrity\nVERIFIED A\nPASS systemd A luks2=$history" "$spent" broken-b
+fallback after-repair "$spent"
+cp "$armed" trial.img
+fallback missing-record "$armed" absent
+fallback readonly-record "$armed" readonly
+fallback duplicate-record "$armed" duplicate
+printf '%4096s' "trial-v1 good $(< /proc/sys/kernel/random/uuid) $(< B.hash) $(< A.hash) $(< initrd/etc/state.uuid)" >stale
+cp stale trial.img
+fallback stale-generation stale
+cp "$good" oversized
+truncate -s 8192 oversized
+cp oversized trial.img
+fallback wrong-size oversized
+cp "$good" torn
+printf X | dd of=torn bs=1 seek=1 conv=notrunc status=none
+cp torn trial.img
+fallback torn-record torn
+cp "$armed" trial.img
+history+=B
+health_boot healthy "TRIAL consumed\nVERIFIED B\nTRIAL committed\nPASS systemd B luks2=$history" "$good"
+history+=B
+health_boot confirmed "TRIAL confirmed\nVERIFIED B\nPASS systemd B luks2=$history" "$good"
+history+=A
+health_boot confirmed-damaged "TRIAL confirmed\nREJECT B integrity\nVERIFIED A\nPASS systemd A luks2=$history" "$good" broken-b
+echo 'PASS one-shot trial and systemd health rollback'
