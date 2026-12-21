@@ -3,13 +3,20 @@
 # Build a disposable ext4 file and detached dm-verity tree. No block devices.
 set -euo pipefail
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
-[[ $EUID != 0 && $# == 2 && $TMPDIR == /tmp/aurora-offline-* ]] || exit 2
+[[ $EUID != 0 && $# == 4 && $TMPDIR == /tmp/aurora-offline-* ]] || exit 2
 cd "$TMPDIR"
 [[ "$PWD" == "$TMPDIR" && "$1" == "$PWD/guest-initrd" ]] || exit 2
 payload=$1
 veritysetup=$2
 install_tool=/usr/lib/dracut/dracut-install
-kver=$(uname -r)
+kver=$3
+module_root=$4
+[[ "$kver" != */* && "$kver" != .* && -n "$kver" && "$module_root" == /* ]]
+modules=${module_root%/}/usr/lib/modules/$kver
+args=(--kerneldir "$modules")
+if [[ $module_root != / ]]; then
+    args+=(-r "$module_root")
+fi
 # The image has a real host-independent PID 1. Its bytes are read through
 # dm-verity after the initramfs has checked the entire guest data device.
 mkdir system
@@ -47,6 +54,6 @@ if "$veritysetup" verify "${options[@]}" interrupted.img system.verity >/dev/nul
 fi
 mkdir "$payload/sysroot"
 "$install_tool" -D "$payload" -l -a dmsetup modprobe dd switch_root
-"$install_tool" -D "$payload" -m virtio_pci dm_verity
-cp /usr/lib/modules/"$kver"/modules.{order,builtin,builtin.modinfo} "$payload/usr/lib/modules/$kver/"
+"$install_tool" -D "$payload" "${args[@]}" -m virtio_pci dm_verity
+cp "$modules"/modules.{order,builtin,builtin.modinfo} "$payload/usr/lib/modules/$kver/"
 depmod -b "$payload" "$kver"

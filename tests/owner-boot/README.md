@@ -77,7 +77,14 @@ extracted RPM binary works as well.
     --efi-guest --veritysetup /usr/bin/veritysetup
 ```
 
-This mode is restricted to the installed image and matching modules.
+This mode defaults to the installed image and matching modules. To test an
+uninstalled update, verify the Fedora RPM signatures and extract the kernel
+and modules together into an empty directory. Provide the usual lib symlink
+to usr/lib and run depmod -b "$ROOT" "$RELEASE" on that extracted tree.
+Append --release "$RELEASE" --modules-root "$ROOT" and
+--kernel "$ROOT/usr/lib/modules/$RELEASE/vmlinuz" to the test. The guest
+uses that release's J715 DTB for offline signing and its own virtual device
+tree at boot. Module discovery stays inside the extracted tree.
 It constructs a disposable 48 MiB ext4 filesystem and a separate hash tree
 using regular files in the private test root. The signed UKI includes the
 root digest in its command line. Its initramfs fixes the table parameters,

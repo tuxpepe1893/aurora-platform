@@ -38,7 +38,7 @@ PUBLIC = 'var/lib/aurora/secboot/keys/stage2.pub'
 SIGNER = 'usr/share/aura/tools/secboot_sign.py'
 
 
-def prepare(work, fixtures, release, packages, kernel, guest, verity):
+def prepare(work, fixtures, release, packages, kernel, guest, verity, modules_root):
     runner = PLATFORM
     if packages:
         runner = work / 'runner'
@@ -62,7 +62,7 @@ def prepare(work, fixtures, release, packages, kernel, guest, verity):
         (payload / 'init').chmod(0o755)
         if verity:
             helper = Path(__file__).with_name('make-verified-root.sh')
-            subprocess.run(['bash', helper, payload, verity], check=True)
+            subprocess.run(['bash', helper, payload, verity, release, modules_root], check=True)
         files = subprocess.check_output(['find', '.', '-print0'], cwd=payload)
         with initrd.open('wb') as out:
             subprocess.run(['cpio', '--null', '-o', '--format=newc'], input=files,
@@ -271,6 +271,7 @@ def main():
     parser.add_argument('fixtures', type=Path, nargs='?')
     parser.add_argument('--packages', type=Path, help='private, extracted root of the five owner RPMs')
     parser.add_argument('--kernel', type=Path, help='arm64 kernel image, requires --release')
+    parser.add_argument('--modules-root', type=Path, help='extracted Fedora RPM root for a candidate verity boot')
     parser.add_argument('--release', help='kernel release matching --kernel')
     parser.add_argument('--efi-guest', action='store_true', help='also boot the UKI in isolated EDK II')
     parser.add_argument('--veritysetup', type=Path, help='also test a separate verified root in the EFI guest')
@@ -284,12 +285,27 @@ def main():
         parser.error('use a fixture directory or --packages')
     if args.efi_guest and not args.packages:
         parser.error('--efi-guest requires --packages')
-    if args.veritysetup and (not args.efi_guest or args.kernel):
-        parser.error('--veritysetup requires --efi-guest and the installed kernel with matching modules')
+    if args.veritysetup and not args.efi_guest:
+        parser.error('--veritysetup requires --efi-guest')
+    if args.modules_root and not (args.veritysetup and args.kernel):
+        parser.error('--modules-root requires --veritysetup and --kernel')
+    if args.veritysetup and args.kernel and not args.modules_root:
+        parser.error('supply the matching --modules-root for an extracted kernel')
     if bool(args.kernel) != bool(args.release):
         parser.error('use --kernel and --release together')
     if args.release and (Path(args.release).name != args.release or args.release in ('.', '..')):
         parser.error('expected a plain release name')
+    modules_root = args.modules_root.resolve() if args.modules_root else Path('/')
+    if args.modules_root:
+        modules = modules_root / 'usr/lib/modules' / args.release
+        image = modules / 'vmlinuz'
+        if (modules_root == Path('/') or not modules.resolve().is_relative_to(modules_root)
+                or image.resolve() != args.kernel.resolve() or not image.is_file()
+                or not image.resolve().is_relative_to(modules.resolve())
+                or not (modules / 'modules.dep').is_file()):
+            parser.error('use matching extracted vmlinuz and depmod index under a separate modules root')
+        if not args.dtb:
+            args.dtb = modules / 'dtb/apple/t8132-j715.dtb'
     if not __debug__:
         parser.error('assertions are needed for this test')
     with tempfile.TemporaryDirectory(prefix='aurora-offline-', dir='/tmp') as directory:
@@ -307,7 +323,7 @@ def main():
         fixtures = work / 'trusted' if packages else args.fixtures.resolve()
         kernel = args.kernel.resolve() if args.kernel else Path('/boot/vmlinuz-' + release)
         verity = args.veritysetup.resolve() if args.veritysetup else None
-        root, cli = prepare(work, fixtures, release, packages, kernel, args.efi_guest, verity)
+        root, cli = prepare(work, fixtures, release, packages, kernel, args.efi_guest, verity, modules_root)
         tempfile.tempdir = str(root)
         case = TrialTests()
         case.setUp()
