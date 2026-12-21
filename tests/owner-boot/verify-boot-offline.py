@@ -9,10 +9,13 @@ enforcing aura.bin and u-boot-nodtb.bin. Uses the running Fedora release's
 public arm64 kernel and DTB, the package's raw Stage 1 binaries and a dummy
 initrd. Pass --dtb to substitute a freshly built J715 device tree. No private keys from the system installation are used.
 """
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -132,7 +135,58 @@ def post_commit_checks(case, wrapper, root, output):
     print('Post-commit preflight verified the rotated pair and rejected simulated advisory SEP evidence.')
 
 
-def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, cli, post_commit):
+def verify_image(root, fixtures, packages, pub, output, seeded, dtb, rust_library, role):
+    trusted_uboot = root / f'{role}-uboot.bin'
+    trusted_uboot.write_bytes(seeded)
+    head = (fixtures / 'aura.bin').resolve()
+    aura = root / 'usr/share/aura' if packages else SOURCES / 'aura'
+    owner = installer.OwnerVerification.load(aura, (fixtures / 'offline-test.pub').resolve(),
+                                             head, trusted_uboot, 1)
+    inspected = installer.inspect_stage2_bytes(output, owner=owner)
+    assert not installer.evaluate_summary(inspected, expected_board='j715',
+                                          installed_uboot=trusted_uboot, installed_aura=head)
+    assert inspected.owner_security_version == 1
+    if rust_library:
+        body = bootchain.loaded_body(output)
+        offset = head.stat().st_size
+        check_runtime_verifier(rust_library, pub, output, body, offset)
+    assert bootchain.stage2_dtbs(output) == [dtb]
+    print('Installer independently verified owner signatures, trusted binaries and J715 board')
+
+
+def compose_previous(case, update, payload, previous_uboot, seed):
+    """Recompose the same payload with just the U-Boot input replaced."""
+    start, end, candidate = update.uboot_member
+    path = case.root / 'usr/lib/aurora-boot/u-boot-nodtb.bin'
+    assert path.read_bytes() == candidate
+    try:
+        path.write_bytes(previous_uboot)
+        before = bootchain.Update(case.root, case.env)
+        _, _, _, prior = before.plan()
+        assert prior == payload[:start] + gzip.compress(previous_uboot, mtime=0) + payload[end:]
+        previous = before.sign(prior)
+        assert previous == before.sign(prior)
+    finally:
+        path.write_bytes(candidate)
+    previous_seeded = bootchain.seeded_uboot(previous_uboot, seed)
+    assert bootchain.stage2_uboot(previous) == previous_seeded
+    assert before.uboot_minimum_hold(previous, case.ctxr) is None
+    return previous, previous_seeded
+
+
+def check_guard(case, pending):
+    """Intercept the Fedora guard's reboot request in the disposable trial."""
+    # The real guard prints that it is rebooting. Keep that out of simulated results.
+    with patch.object(bootchain, 'subprocess', autospec=True) as commands, redirect_stdout(io.StringIO()):
+        bootchain.Update(case.root, case.env).guard()
+        if pending:
+            commands.run.assert_called_once_with(['systemctl', '--no-block', 'reboot'], check=True)
+        else:
+            commands.run.assert_not_called()
+
+
+def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, cli, post_commit,
+             previous_uboot=None):
     wrapper = case.signer(f'import os, sys\nos.execv({cli!r}, [{cli!r}, "--root", {str(root)!r}, *sys.argv[1:]])\n')
     case.ctxr_setup()  # Fake partition, pin capability, mocked ESP and device probes.
     case.put('/proc/device-tree/compatible', b'apple,j715\0apple,t8132\0apple,arm-platform\0')
@@ -183,29 +237,16 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
     assert first == target.read_bytes()
     output = update.sign(payload)
     assert output == first and output != payload
-    start, end, old = update.uboot_member
+    start, end, candidate = update.uboot_member
     seed = (root / 'ubootefi.var').read_bytes()
-    seeded = bootchain.seeded_uboot(old, seed)
+    seeded = bootchain.seeded_uboot(candidate, seed)
     expected = payload[:start] + gzip.compress(seeded, mtime=0) + payload[end:]
     body = bootchain.loaded_body(output)
     offset = (fixtures / 'aura.bin').stat().st_size
     assert body[:offset] + body[offset + 4096:] == expected
     assert output == update.sign(payload)
     print('Fedora verified a reproducible dual-signed Stage 2 of', len(output), 'bytes')
-    trusted_uboot = root / 'trusted-uboot.bin'
-    trusted_uboot.write_bytes(seeded)
-    head = (fixtures / 'aura.bin').resolve()
-    aura = root / 'usr/share/aura' if packages else SOURCES / 'aura'
-    owner = installer.OwnerVerification.load(aura, (fixtures / 'offline-test.pub').resolve(),
-                                             head, trusted_uboot, 1)
-    inspected = installer.inspect_stage2_bytes(output, owner=owner)
-    assert not installer.evaluate_summary(inspected, expected_board='j715',
-                                          installed_uboot=trusted_uboot, installed_aura=head)
-    assert inspected.owner_security_version == 1
-    if rust_library:
-        check_runtime_verifier(rust_library, pub, output, body, offset)
-    assert bootchain.stage2_dtbs(output) == [dtb]
-    print('Installer independently verified owner signatures, trusted binaries and J715 board')
+    verify_image(root, fixtures, packages, pub, output, seeded, dtb, rust_library, 'trusted')
     print('Test DTB sha256', hashlib.sha256(dtb).hexdigest())
     shutil.copyfile(root / 'stranger.efi', loader)
     try:
@@ -218,7 +259,14 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
     case.put('/esp/EFI/BOOT/BOOTAA64.EFI', loader.read_bytes())
     previous = case.ctxr.read_bytes()
     if post_commit:
-        previous = update.sign(payload + b'chosen.offline-test=previous\n')
+        if previous_uboot is None:
+            previous = update.sign(payload + b'chosen.offline-test=previous\n')
+        else:
+            previous, prior_seeded = compose_previous(case, update, payload, previous_uboot, seed)
+            assert previous != output and prior_seeded != seeded
+            assert bootchain.stage2_uboot(output) == seeded
+            assert update.uboot_minimum_hold(output, case.ctxr) is None
+            verify_image(root, fixtures, packages, pub, previous, prior_seeded, dtb, rust_library, 'previous')
         case.ctxr.write_bytes(previous)
         (stage1 / 'sha256').write_bytes(hashlib.sha256(bootchain.loaded_body(previous)).digest())
     case.apply()
@@ -244,6 +292,11 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
     fields(summary, stage='stage2', flavour='secure', state='verified', policy='enforce',
            **{'stage1-flavour': 'secure', 'uefi-secure-boot': 'enforcing'})
     case.assert_ctxr_unchanged(case.commit)  # stale Stage 1 digest
+    if previous_uboot is not None:
+        check_guard(case, pending=True)
+        assert case.ctxr.read_bytes() == previous and case.candidate.read_bytes() == output
+        assert case.marker.read_bytes() == b'spent\nm1n1/boot-ctxr.bin.next\n'
+        print('Mock guard requested fallback after stale evidence and preserved the signed image')
     (stage1 / 'sha256').write_bytes(hashlib.sha256(body).digest())
     for prop, value in (('flavour', b'dev\0'), ('state', b'partial\0'), ('uefi-secure-boot', b'off\0'),
                         ('measurement@1/sha256', b'T' * 32), ('measurement@2/sha256', b'U' * 32),
@@ -264,6 +317,11 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
     assert case.ctxr.with_suffix('.bin.prev').read_bytes() == previous
     assert case.target.read_bytes() == b'GOOD-STAGE2'
     assert not case.marker.exists()
+    if previous_uboot is not None:
+        check_guard(case, pending=False)
+        assert update.uboot_downgrade_hold(output, case.ctxr.with_suffix('.bin.prev')) is None
+        assert 'is older than' in (update.uboot_downgrade_hold(previous, case.ctxr) or '')
+        print('Guard idle after commit. Fedora accepted the upgrade and held the reverse update')
     print('Simulated CTXR commit preserved the fallback and refused incomplete measurements')
     # Feed the result to the matching stage1 preflight in the same private root.
     (root / 'boot/efi/m1n1').mkdir()
@@ -287,6 +345,8 @@ def main():
     parser.add_argument('--packages', type=Path, help='private, extracted root of the five owner RPMs')
     parser.add_argument('--kernel', type=Path, help='arm64 kernel image, requires --release')
     parser.add_argument('--post-commit', action='store_true', help='also test stage2 preflight with a signed fallback')
+    parser.add_argument('--previous-uboot', type=Path, metavar='FILE',
+                        help='test a distinct older U-Boot with --packages, implies --post-commit')
     parser.add_argument('--modules-root', type=Path, help='extracted Fedora RPM root for a candidate verity boot')
     parser.add_argument('--release', help='kernel release matching --kernel')
     parser.add_argument('--efi-guest', action='store_true', help='also boot the UKI in isolated EDK II')
@@ -299,6 +359,12 @@ def main():
         parser.error('run the test as a regular user')
     if bool(args.fixtures) == bool(args.packages):
         parser.error('use a fixture directory or --packages')
+    if args.previous_uboot:
+        if not args.packages:
+            parser.error('--previous-uboot requires --packages')
+        if args.previous_uboot.is_symlink() or not args.previous_uboot.is_file():
+            parser.error('--previous-uboot requires a regular binary file')
+        args.post_commit = True
     if args.accelerator and not args.efi_guest:
         parser.error('--tcg and --kvm require --efi-guest')
     if args.efi_guest and not args.packages:
@@ -337,6 +403,18 @@ def main():
             os.environ['BOOTCHAIN_MODULE'] = str(packages / 'usr/libexec/aurora/bootchain.py')
         global bootchain
         from test_bootchain import TrialTests, bootchain
+        previous_uboot = None
+        if args.previous_uboot:
+            previous_uboot = args.previous_uboot.read_bytes()
+            candidate = (packages / 'usr/lib/aurora-boot/u-boot-nodtb.bin').read_bytes()
+            prior = bootchain.uboot_source(previous_uboot)
+            current = bootchain.uboot_source(candidate)
+            if not prior or not current or not prior[1] or not current[1]:
+                parser.error('both U-Boot images need a known source time and commit')
+            same = prior[1].startswith(current[1]) or current[1].startswith(prior[1])
+            if same or prior[0] >= current[0]:
+                parser.error('--previous-uboot must be from a distinct, older commit')
+            print('Offline U-Boot upgrade simulation from', prior[1], 'to', current[1])
         release = args.release or os.uname().release
         fixtures = work / 'trusted' if packages else args.fixtures.resolve()
         kernel = args.kernel.resolve() if args.kernel else Path('/boot/vmlinuz-' + release)
@@ -346,7 +424,8 @@ def main():
         case = TrialTests()
         case.setUp()
         try:
-            exercise(case, root, fixtures, release, args.dtb, args.rust_library, packages, cli, args.post_commit)
+            exercise(case, root, fixtures, release, args.dtb, args.rust_library, packages, cli, args.post_commit,
+                     previous_uboot)
             if args.efi_guest:
                 efi_guest.boot(root, release, args.firmware_tools, args.accelerator or 'kvm')
         finally:
