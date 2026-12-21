@@ -13,7 +13,7 @@ with owner-template support. The components tested together are
 
 - aura and aura-owner-stage2 1.0.0~b23-6
 - uboot-aurora 2026.07-34
-- aurora-secboot 0.1.13-23
+- aurora-secboot 0.1.13-24 (0.1.13-23 for the earlier tests without preflight)
 - update-aura 20261124-33
 
 Extract only those five binary RPMs in a new directory using
@@ -107,3 +107,31 @@ refusal check still runs.
 This small fixture does not migrate a writable Fedora install, verify the
 user's files, provide an updater for two system slots or establish rollback
 policy for deployment.
+
+## Physical owner trial on the J715
+
+A separate owner-key test on a 15-inch M4 MacBook Air (T8132, J715)
+ran Fedora 45 with kernel `7.3.0-79.fc45.aurora.aarch64`. It used the
+experimental packages above, including aurora-secboot 0.1.13-24. The
+existing enforcing Stage 1, signed UKI and SEP audit policy stayed in
+place. No distribution release keys were involved.
+
+The original Stage 2 measured its payloads without enforcing them. A
+single trial of the signed owner template committed the exact staged
+digest. The kernel reported five verified measurements, enforcement at
+Stage 1, Stage 2 and U-Boot, state `verified` and advisory `0`. The EFI
+measurement was unchanged. Lockdown was in integrity mode, module
+signatures were required and kexec loading was disabled. The fwupd
+`Apple.BootChain` check passed after the restart.
+
+The read-only `aurora-secboot stage2 preflight --json` check confirmed
+the committed receipt, the active payload signature and the ability of
+both U-Boot seeds to verify the installed UKI. Both images had security
+version 1. The preflight still returned 1 because the preserved previous
+image had only an outer signature. A verified current boot can coexist
+with a fallback that lacks payload enforcement. Preserve the working
+fallback and keep SEP in audit mode in this situation.
+
+The encrypted Btrfs root remained writable. This run did not test a
+physical fallback, strict SEP unlock, an authenticated root on the Mac,
+Apple Recovery after disk changes or a second model.
