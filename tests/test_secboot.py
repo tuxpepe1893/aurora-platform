@@ -1971,7 +1971,7 @@ class Stage1Tests(TempCase):
         fx.run('stage2', 'sign').check_returncode()
         good = boot.read_bytes()
         old = fx.root / 'legacy.bin'
-        old.write_bytes(stage2_image(uboot='none'))
+        old.write_bytes(stage2_image(old=True, uboot='none'))
         for path in (boot, nxt):
             with self.subTest(path=path.name):
                 boot.write_bytes(good)
