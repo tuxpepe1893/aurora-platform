@@ -5,10 +5,21 @@ set -eu
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
 [[ $(< /proc/1/comm) == systemd ]]
 slot=$(< /etc/slot)
-grep -Eq '^/dev/dm-0 / ext4 ro[, ]' /proc/mounts
-grep -qx system /sys/block/dm-0/dm/name
+dev=$(< /sys/block/dm-0/dev)
+grep -Eq "^[0-9]+ [0-9]+ $dev / / ro[, ].* - ext4 " /proc/self/mountinfo
 [[ $(< /sys/block/dm-0/ro) == 1 ]]
 if (echo test >/etc/unexpected-write) 2>/dev/null; then exit 1; fi
+if [[ -e /etc/state.uuid ]]; then
+    grep -qx root /sys/block/dm-0/dm/name
+    [[ $(< /run/checked-root) == "$slot" ]]
+    [[ $(< /sys/block/vdc/serial) == persistent && $(< /sys/block/vdc/ro) == 0 ]]
+    [[ $(< /sys/block/vdd/serial) == test-key && $(< /sys/block/vdd/ro) == 1 ]]
+    [[ $(< /sys/block/vdd/size) == 1 ]]
+    [[ $(blkid -s UUID -o value /dev/vdc) == "$(< /etc/state.uuid)" ]]
+    cryptsetup open --type luks2 --key-file /dev/vdd /dev/vdc persistent
+else
+    grep -qx system /sys/block/dm-0/dm/name
+fi
 grep -qx persistent /sys/block/dm-1/dm/name
 grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
 mount -t ext4 -o rw,nodev,nosuid,noexec /dev/dm-1 /var
@@ -43,5 +54,5 @@ fi
 if [[ $slot == B && -f /run/counted-esp ]]; then
     /usr/libexec/counted-good
 fi
-echo "PASS systemd $slot luks2=$history"
+printf '\nPASS systemd %s luks2=%s\n' "$slot" "$history"
 systemctl --force --force poweroff

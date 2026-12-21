@@ -1,0 +1,82 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# A signed UKI and an actual Fedora dracut initramfs with the stock
+# systemd verity generator. All drives are private temporary files.
+: "${cli[0]:?}" "${cpu[0]:?}" "${release:?}" "${work:?}" "${here:?}" "${root:?}" "${fw:?}" "${verity:?}" "${keys:?}"
+[[ $work == /tmp/aurora-rollback.* && $PWD == "$work" && $EUID != 0 ]]
+mkdir early
+bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin \
+    --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
+    --proc /proc --dev /dev --tmpfs /run --tmpfs /sys --tmpfs /tmp --tmpfs /var --tmpfs /etc \
+    --ro-bind "$verity" /tools/veritysetup --ro-bind /etc/os-release /etc/os-release --ro-bind "$here" /test --bind "$work/early" /out \
+    --clearenv --setenv PATH /usr/bin:/usr/sbin:/bin:/sbin --setenv HOME /tmp --setenv LANG C.UTF-8 \
+    /bin/bash /test/dracut-build
+make_disk() {
+    local slot=$1 hash left right
+    hash=$(<"$slot.hash")
+    [[ $hash =~ ^[a-f0-9]{64}$ ]]
+    left=${hash:0:8}-${hash:8:4}-${hash:12:4}-${hash:16:4}-${hash:20:12}
+    right=${hash:32:8}-${hash:40:4}-${hash:44:4}-${hash:48:4}-${hash:52:12}
+    truncate -s 54M "$slot.gpt"
+    sfdisk --quiet --no-reread --no-tell-kernel "$slot.gpt" <<LAYOUT
+label: gpt
+start=2048, size=98304, type=B921B045-1DF0-41C3-AF44-4C6F280D3FAE, uuid=$left
+start=100352, size=8192, type=DF3300CE-D69F-4C92-978C-9BFB0F38D820, uuid=$right
+LAYOUT
+    [[ $(stat -c %s "$slot.img") == 50331648 && $(stat -c %s "$slot.tree") -lt 4194304 ]]
+    dd if="$slot.img" of="$slot.gpt" bs=1M seek=1 conv=notrunc status=none
+    dd if="$slot.tree" of="$slot.gpt" bs=1M seek=49 conv=notrunc status=none
+    printf '%s %s %s %s\n' "$slot" "$hash" "$left" "$right" >early/etc/expected-root
+    (cd early && find . -print0 | cpio --quiet --null -o -H newc --owner=0:0 | gzip -1) >"$root/boot/initramfs-$release.img"
+    printf 'console=ttyAMA0 loglevel=3 aurora_efi_guest=1 systemd.log_target=console systemd.log_level=warning systemd.show_status=no root=/dev/mapper/root ro roothash=%s rootfstype=ext4 rootflags=noload rd.timeout=25\n' "$hash" >"$root/etc/kernel/cmdline"
+    "${cli[@]}" uki build "$release" --output "/$slot.efi"
+    sbverify --cert "$keys/db.crt" "$root/$slot.efi"
+}
+mkfs.fat -C -F 32 esp.img 131072
+mmd -i esp.img ::/EFI ::/EFI/BOOT
+make_disk A
+make_disk B
+cp B.gpt damaged.gpt
+dd if=/dev/urandom of=damaged.gpt bs=4096 count=1 seek=12543 conv=notrunc status=none
+cp B.gpt stale.gpt
+dd if=A.tree of=stale.gpt bs=1M seek=49 conv=notrunc status=none
+# A valid A data/tree pair, still addressed by the B GPT identifiers.
+cp stale.gpt previous-pair.gpt
+dd if=A.img of=previous-pair.gpt bs=1M seek=1 conv=notrunc status=none
+boot_dracut() {
+    local name=$1 slot=$2 disk=$3 expected=$4
+    local before
+    before=$(sha256sum state.img)
+    echo "Boot $name"
+    mcopy -o -i esp.img "$root/$slot.efi" ::/EFI/BOOT/BOOTAA64.EFI
+    cp vars.json active.json
+    timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        "${cpu[@]}" -smp 2 -m 1024 -no-user-config -nodefaults -no-reboot \
+        -display none -nic none -serial stdio -monitor none \
+        -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
+        -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile=active.json \
+        -drive if=none,id=esp,format=raw,file=esp.img,readonly=on \
+        -device virtio-blk-pci,drive=esp,serial=guest-esp,bootindex=1 \
+        -drive "if=none,id=system,format=raw,file=$disk.gpt,readonly=on" \
+        -device virtio-blk-pci,drive=system,serial=verified-root \
+        -drive if=none,id=data,format=raw,file=state.img \
+        -device virtio-blk-pci,drive=data,serial=persistent \
+        -drive if=none,id=guestkey,format=raw,file=key.img,readonly=on \
+        -device virtio-blk-pci,drive=guestkey,serial=test-key >"$name.log" 2>&1 ||
+        { tail -c 3200 "$name.log"; exit 1; }
+    tr -d '\r' <"$name.log" | grep -E '^(DRACUT|PASS systemd) ' >"$name.result" || true
+    cat "$name.result"
+    if [[ $expected == *refused* ]]; then
+        [[ $(sha256sum state.img) == "$before" ]]
+        if grep -Eq 'Switching root|DRACUT verified|PASS systemd' "$name.log"; then exit 1; fi
+    fi
+    diff -u <(printf 'DRACUT generated %s secure-boot=1\n%b\n' "$slot" "$expected") "$name.result" ||
+        { tail -c 3200 "$name.log"; exit 1; }
+}
+boot_dracut first A A 'DRACUT verified A\nPASS systemd A luks2=A'
+boot_dracut updated B B 'DRACUT verified B\nPASS systemd B luks2=AB'
+boot_dracut rejected B damaged 'DRACUT refused B integrity'
+boot_dracut metadata B stale 'DRACUT refused B integrity'
+boot_dracut pair B previous-pair 'DRACUT refused B root-hash'
+boot_dracut previous A A 'DRACUT verified A\nPASS systemd A luks2=ABA'

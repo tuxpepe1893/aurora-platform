@@ -1,0 +1,58 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Caller supplies a fresh mount namespace, /test and an empty /out.
+set -euo pipefail
+umask 022
+cd /tmp
+mkdir -p /etc/dracut.conf.d /var/tmp
+echo 'root:x:0:0:root:/root:/bin/bash' >/etc/passwd
+echo 'root:x:0:' >/etc/group
+dracut --no-hostonly --no-hostonly-cmdline --no-kernel --no-compress \
+    --conf /dev/null --confdir /etc/dracut.conf.d \
+    --modules 'systemd systemd-initrd systemd-veritysetup systemd-modules-load dracut-systemd base initqueue rootfs-block' \
+    --install 'bash dmsetup grep od readlink cat' /tmp/base.img
+cd /out
+lsinitrd --unpack /tmp/base.img
+test -x usr/lib/systemd/system-generators/systemd-veritysetup-generator
+test -x usr/lib/systemd/systemd-veritysetup
+test ! -e etc/aurora/image-layout
+/usr/lib/dracut/dracut-install -D "$PWD" -l /tools/veritysetup /usr/bin/veritysetup
+release=$(uname -r)
+modules=/usr/lib/modules/$release
+/usr/lib/dracut/dracut-install -D "$PWD" --kerneldir "$modules" -m virtio_pci dm_verity dm_crypt
+cp "$modules"/modules.{order,builtin,builtin.modinfo} "usr/lib/modules/$release/"
+depmod -b "$PWD" "$release"
+mkdir -p etc/modules-load.d usr/libexec
+printf 'virtio_pci\ndm_verity\ndm_crypt\n' >etc/modules-load.d/guest.conf
+install -m755 /test/dracut-check usr/libexec/verify-guest
+units=usr/lib/systemd/system
+mkdir -p "$units/sysroot.mount.d" "$units/systemd-veritysetup@root.service.d"
+cat >"$units/systemd-veritysetup@root.service.d/precheck.conf" <<'CONF'
+[Unit]
+FailureAction=poweroff-force
+
+[Service]
+ExecStartPre=/usr/libexec/verify-guest precheck
+CONF
+cat >"$units/sysroot.mount.d/verify.conf" <<'CONF'
+[Unit]
+Requires=verify-guest.service
+After=verify-guest.service
+CONF
+cat >"$units/verify-guest.service" <<'UNIT'
+[Unit]
+Description=Check the guest verity mapping before mounting
+DefaultDependencies=no
+Requires=systemd-veritysetup@root.service dev-mapper-root.device
+After=systemd-veritysetup@root.service dev-mapper-root.device
+Before=sysroot.mount
+FailureAction=poweroff-force
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/verify-guest
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+UNIT

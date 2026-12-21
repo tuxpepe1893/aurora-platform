@@ -4,7 +4,11 @@
 set -euo pipefail
 [[ $EUID != 0 ]] || exit 2
 second=
-if [[ ${1:-} == --counted ]]; then
+dracut_mode=no
+if [[ ${1:-} == --dracut ]]; then
+    dracut_mode=yes
+    shift
+elif [[ ${1:-} == --counted ]]; then
     [[ $# -ge 2 ]] || exit 2
     second=$(realpath -e "$2")
     [[ $second == */usr/lib/modules/"${second##*/}" && -f $second/vmlinuz ]]
@@ -80,10 +84,20 @@ if [[ -n $second ]]; then
     "$install_tool" -D "$work/system" -l -a /usr/lib/systemd/systemd-bless-boot
     install -m755 "$here/counted-good" system/usr/libexec/counted-good
 fi
+if [[ $dracut_mode == yes ]]; then
+    ln -s /usr/lib/systemd/systemd system/usr/sbin/init
+    ln -s rollback.target system/usr/lib/systemd/system/default.target
+    "$install_tool" -D "$work/system" -l -a cryptsetup blkid
+    cp initrd/etc/state.uuid system/etc/
+fi
 for slot in B A; do
     echo "$slot" >system/etc/slot
     mkfs.ext4 -q -b 4096 -d system -O ^has_journal -E lazy_itable_init=0 -F "$slot.img" 12288
-    options=(--no-superblock --hash=sha256 --salt=- --data-block-size=4096 --hash-block-size=4096 "--root-hash-file=$slot.hash")
+    options=(--hash=sha256 --data-block-size=4096 --hash-block-size=4096 "--root-hash-file=$slot.hash")
+    # The distribution generator expects a verity superblock.
+    if [[ $dracut_mode != yes ]]; then
+        options+=(--no-superblock --salt=-)
+    fi
     "$verity" format "${options[@]}" "$slot.img" "$slot.tree"
     "$verity" verify "${options[@]}" "$slot.img" "$slot.tree"
     printf '%s %s\n' "$slot" "$(<"$slot.hash")" >>initrd/etc/roots
@@ -114,6 +128,11 @@ fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
 if [[ -n $second ]]; then
     # shellcheck source=counted-cases
     source "$here/counted-cases"
+    exit 0
+fi
+if [[ $dracut_mode == yes ]]; then
+    # shellcheck source=dracut-cases
+    source "$here/dracut-cases"
     exit 0
 fi
 mkfs.fat -C -F 32 esp.img 131072

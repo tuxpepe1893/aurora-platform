@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Run before sysroot.mount in the disposable dracut image.
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+[[ $(< /proc/1/comm) == systemd && -f /etc/initrd-release ]]
+grep -qw aurora_efi_guest=1 /proc/cmdline
+grep -Fq '[integrity]' /sys/kernel/security/lockdown
+grep -qx Y /sys/module/module/parameters/sig_enforce
+grep -qx 1 /proc/sys/kernel/kexec_load_disabled
+sb=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c)
+[[ $((sb)) == 1 ]]
+[[ -f /run/systemd/generator/systemd-veritysetup@root.service ]]
+read -r slot hash left right </etc/expected-root
+[[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
+grep -qw "roothash=$hash" /proc/cmdline
+data=/dev/disk/by-partuuid/$left
+tree=/dev/disk/by-partuuid/$right
+[[ -b $data && -b $tree ]]
+if [[ ${1:-} == precheck ]]; then
+    # Udev can read corrupt blocks while identifying a newly mapped device.
+    # Check the whole image before the generator activates the mapping.
+    exec >/dev/console 2>&1
+    [[ ! -e /dev/mapper/root && ! -e /sysroot/etc/slot ]]
+    printf '\nDRACUT generated %s secure-boot=1\n' "$slot"
+    if veritysetup verify "$data" "$tree" "$hash" >/run/verity-check 2>&1; then
+        exit 0
+    else
+        rc=$?
+    fi
+    # A missing tool or an unreadable disk must never count as a refusal.
+    if [[ $rc == 2 ]] && grep -q '^Verification failed at position ' /run/verity-check; then
+        reason=integrity
+    elif [[ $rc == 1 ]] && grep -Fxq 'Verification of root hash failed.' /run/verity-check; then
+        reason=root-hash
+    else
+        cat /run/verity-check >&2
+        exit "$rc"
+    fi
+    printf '\nDRACUT refused %s %s\n' "$slot" "$reason"
+    exit 1
+fi
+[[ -b /dev/mapper/root && ! -e /sysroot/etc/slot ]]
+grep -qx root /sys/block/dm-0/dm/name
+grep -qx 1 /sys/block/dm-0/ro
+grep -qx 98304 /sys/block/dm-0/size
+data=$(readlink -f "$data")
+tree=$(readlink -f "$tree")
+datadev=$(< "/sys/class/block/${data##*/}/dev")
+treedev=$(< "/sys/class/block/${tree##*/}/dev")
+dmsetup table root | grep -Eq "^0 98304 verity 1 $datadev $treedev 4096 4096 12288 1 sha256 $hash "
+dmsetup status root | grep -Eq 'verity V'
+printf '%s\n' "$slot" >/run/checked-root
+printf '\nDRACUT verified %s\n' "$slot"

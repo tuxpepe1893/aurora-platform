@@ -135,3 +135,54 @@ limits automatic recovery by B. It cannot revoke an older signed UKI or
 prevent firmware from selecting it on a later boot. The test does not
 implement a version floor, authenticate mutable data, run Apple firmware,
 or deploy a loader to a Mac.
+
+## Fedora dracut and a signed root hash
+
+The optional dracut test boots a minimal system with Fedora's
+[systemd verity generator](https://www.freedesktop.org/software/systemd/man/latest/systemd-veritysetup-generator.html).
+It uses the running ARM64 kernel for both systems. Each signed UKI
+contains the kernel, a dracut initramfs and one SHA-256 root hash on
+the embedded command line. The two halves of that hash identify the
+data and hash partitions using the
+[Discoverable Partitions Specification](https://systemd.io/DISCOVERABLE_PARTITIONS/).
+Each temporary GPT disk holds a 48 MiB read-only ext4 root and its
+verity tree. The guest ESP and system disk are read-only.
+
+In addition to the default dependencies, install bubblewrap, sfdisk,
+gzip, dracut with lsinitrd and the systemd-veritysetup module, and
+systemd-veritysetup. Allow 1 GiB of guest RAM and 2 GiB of temporary
+space. Use a host that permits unprivileged user namespaces. Run
+
+```sh
+tests/owner-boot/rollback/test --dracut
+```
+
+The same two optional dependency paths can follow `--dracut`.
+Bubblewrap isolates the initramfs build from the host's disks and
+boot configuration. The test expects Fedora 45's English veritysetup
+diagnostics and the device order assigned by this QEMU configuration.
+
+A guest-only pre-start check runs on the generated verity service.
+It verifies the entire data area before the service creates the mapping.
+This ordering keeps udev from probing a damaged filesystem first. A
+second check verifies the active mapping's devices, size, hash and status
+before the root mount. After the switch, a systemd service verifies the
+read-only root, unlocks a separate LUKS2 volume using a disposable
+virtual key disk, and checks the shared home marker.
+
+| Selected UKI and disk | Expected outcome |
+|---|---|
+| A with its own disk | Create the home marker and record A. |
+| B with its own disk | Read the marker and extend the history to AB. |
+| B with damage in the final data block | Stop on an integrity error before mapping. |
+| B with A's verity tree | Stop on an integrity error before mapping. |
+| B with both A partitions under B's partition IDs | Reject the valid older pair against B's signed root hash. |
+| A with its original disk | Read the marker and extend the history to ABA. |
+
+Each refusal must leave the encrypted disk byte-for-byte unchanged.
+The harness selects the UKI and GPT disk and resets the guest firmware
+variables for each start. The last case models manual recovery.
+Automatic fallback is covered separately by the counted experiment.
+The guest contains neither a desktop nor a production key delivery
+service. It does not test installed Apple firmware, the Aurora Btrfs
+layout, revocation of older signed UKIs or a change to host boot policy.
