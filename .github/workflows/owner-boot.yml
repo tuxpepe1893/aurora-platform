@@ -1,0 +1,40 @@
+name: Signed UKI and verified root
+
+on:
+  pull_request:
+    paths:
+      - 'secboot/**'
+      - 'tests/secboot-roundtrip'
+      - 'tests/owner-boot/**'
+      - '.github/workflows/owner-boot.yml'
+  push:
+    paths:
+      - 'secboot/**'
+      - 'tests/secboot-roundtrip'
+      - 'tests/owner-boot/**'
+      - '.github/workflows/owner-boot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owner-boot-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  efi-guest:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Prepare Fedora tools and matching kernel modules
+        run: docker build -t owner-boot - < tests/owner-boot/Dockerfile
+      - name: Boot the complete root and reject an interrupted copy and a different signer
+        run: |
+          docker run --rm --read-only --network none --user 65534:65534 \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,size=2g,mode=1777 \
+            -v "$PWD:/src:ro" -w /src owner-boot

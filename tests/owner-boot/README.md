@@ -7,10 +7,11 @@ emulation, temporary signing keys and image files under `/tmp`. It requires
 no KVM, physical disk access, host mounts or firmware changes.
 
 Use the tools required by `tests/secboot-roundtrip`, plus QEMU with
-`uefi-vars-sysbus`, edk2-aarch64, python3-virt-firmware, dracut-install,
-cpio, dosfstools, mtools, mkfs.ext4, veritysetup, dmsetup and kmod. The
-kernel needs signed virtio-pci and dm-verity modules, virtio block support,
-ext4 and EFI Secure Boot support. Allow 1.5 GiB of guest memory and space
+`uefi-vars-sysbus` (Fedora package `qemu-device-uefi-vars`), edk2-aarch64,
+python3-virt-firmware, dracut-install, cpio, dosfstools, mtools, mkfs.ext4,
+veritysetup, dmsetup and kmod. The kernel needs virtio-pci, dm-verity,
+virtio block, ext4 and EFI Secure Boot support. Any loaded modules must
+be signed. Allow 1.5 GiB of guest memory and space
 for three temporary FAT images and a 48 MiB root filesystem.
 
 From the Platform checkout, run
@@ -40,3 +41,22 @@ A successful run exercises three boots.
 The test covers the EFI handoff and a disposable filesystem. Apple firmware,
 Aura, U-Boot, the installed root, data migration and recovery are outside
 its scope.
+
+## ARM64 continuous integration
+
+The [owner-boot workflow](../../.github/workflows/owner-boot.yml) runs
+these three cases when the test, signing tools or workflow change. The
+Fedora 45 container downloads and verifies matching Fedora kernel RPMs
+at build time. It uses software emulation even when KVM is available.
+The runner mounts the checkout read-only, disables container networking
+and keeps the test keys, guest images and firmware variables in tmpfs.
+
+Run these commands from the repository root on an ARM64 Docker host.
+
+```sh
+docker build -t owner-boot - < tests/owner-boot/Dockerfile
+docker run --rm --read-only --network none --user 65534:65534 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=2g,mode=1777 \
+  -v "$PWD:/src:ro" -w /src owner-boot
+```
