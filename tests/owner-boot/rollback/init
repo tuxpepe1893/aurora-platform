@@ -21,7 +21,7 @@ grep -q '^1' /proc/sys/kernel/kexec_load_disabled
 echo 1 >/proc/sys/kernel/printk
 echo "PASS EFI guest owner $(uname -r) secure-boot=1 lockdown=integrity module-signature=required kexec-load=disabled"
 # Both allowed roots and their preference order are inside this signed initrd.
-# The writable disk never selects a system image.
+# A separate guest trial record can only suppress the signed candidate.
 modprobe virtio_pci
 modprobe dm_verity
 modprobe dm_crypt
@@ -46,9 +46,19 @@ state=${disks[persistent]:-}
 [[ $(blkid -p -s UUID -o value "/dev/$state") == "$(< /etc/state.uuid)" ]] || stop_guest 'wrong state'
 key=${disks[test-key]:-}
 [[ -n $key && $(<"/sys/block/$key/ro") == 1 && $(<"/sys/block/$key/size") == 1 ]] || stop_guest 'missing key'
+skip_candidate=no
+if [[ -d /etc/trial ]]; then
+    # shellcheck source=trial-init
+    source /etc/trial-init
+    if ! select_trial; then
+        skip_candidate=yes
+        echo 'TRIAL fallback'
+    fi
+fi
 # Read all blocks before trusting the root, including blocks unused at startup.
 while read -r slot hash <&3; do
     [[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
+    if [[ $slot == B && $skip_candidate == yes ]]; then continue; fi
     data=${disks[root-$slot]:-}
     tree=${disks[tree-$slot]:-}
     if [[ -z $data || -z $tree ]]; then

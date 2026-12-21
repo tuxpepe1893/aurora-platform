@@ -1,9 +1,10 @@
 # Two verified system images and a persistent data disk
 
-This guest test keeps a single signed UKI at the default ARM64 EFI path.
+This guest test uses one signed UKI at a time at the default ARM64 EFI path.
 The signed initramfs contains the ordered root hashes for system B and
 system A, plus the expected LUKS2 volume UUID. There is no intermediate
-loader or writable preference file. Both systems use the same kernel.
+loader. The third UKI also checks a separate trial disk. Both systems
+use the same kernel.
 The host creates temporary keys and files and removes them on exit.
 
 Run as an unprivileged user from the Platform checkout on Fedora ARM64.
@@ -25,7 +26,7 @@ network adapters or persistent firmware settings are passed to the guest.
 
 ## Expected evidence
 
-Each of the 13 subsequent boots starts at EDK II. The initramfs checks EFI Secure Boot, kernel
+Each of the first 13 signed boots starts at EDK II. The initramfs checks EFI Secure Boot, kernel
 lockdown, module enforcement and the kexec setting. It reads every block
 through dm-verity before mounting a root. The initramfs unlocks the
 expected volume using a read-only virtual key disk. Fedora systemd runs
@@ -46,16 +47,40 @@ the boot history and checks a persistent /home marker under /var/home.
 | Restored disks | B reads the existing history. |
 | Second signed UKI authorizes only B | Damaged B stops even with intact A. Restored B starts. |
 
-The final history must be `AABBABB`. Refused boots must leave no entries.
+After these 13 boots the history must be `AABBABB`. Refused boots must leave no entries.
 The images contain a small Fedora userspace for this test. A UUID checks
 attachment mistakes only. LUKS2 provides encryption here without
 data authentication. The key disk simulates key delivery. It is never
 included in the UKI. This test exercises neither SEP nor a human unlock.
 Use synthetic data only.
 
-This experiment covers system data errors visible to dm-verity during
-startup. It cannot recover from failure of the shared firmware, UKI,
-kernel or initramfs, or from a later userspace fault. Removing A from
-one signed UKI does not prevent replay of an older signed UKI. A real
-rollout needs separate boot recovery, version policy, secure key
-delivery, OS health checks and backwards-compatible state migrations.
+## One-shot userspace trial
+
+The next 16 boots share one signed UKI. An additional 4096-byte virtual
+disk records a single attempt for B. The signed initramfs contains three
+exact record templates bound to this build generation, the ordered pair
+of root hashes and the LUKS UUID. It only considers B if the disk matches
+the armed or confirmed template. It flushes and checks the spent record
+before trying an armed image. The systemd test can confirm B only after
+checking the encrypted home marker, syncing data and unmounting /var.
+The host compares the full record after each QEMU exit.
+
+| Guest case | Expected result |
+|---|---|
+| Healthy filesystem, failing service | B reaches systemd and fails before confirmation. On the next boot A reads the same home marker. |
+| Spent trial with broken A | Neither image starts, even with a valid B. |
+| Incorrect unlock key | The trial stays spent. Restoring the key starts A. |
+| Incomplete candidate | A boots immediately. Restoring B alone does not rearm it. |
+| Missing, read-only, duplicate, stale, oversized or torn record | Only verified A is eligible. |
+| Fresh trial after repair | B confirms and boots again. A damaged B still fails integrity and falls back to A. |
+
+This experiment tests recovery on the **next start**. The harness starts
+each guest. It has no watchdog to restart a hung machine. The failed
+service is synthetic and does not exercise a full desktop session.
+The trial disk is untrusted. A writer could copy or replay a valid record
+to influence availability or select either already authorized system.
+No record can supply a new root hash. Removing A from one UKI does not
+prevent replay of an older signed UKI. The shared firmware, UKI, kernel
+and early initramfs still need independent recovery. A real rollout also
+needs version policy, secure key delivery, application health checks and
+backwards-compatible state migrations.

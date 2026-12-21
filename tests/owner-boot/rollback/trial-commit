@@ -1,0 +1,13 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Commit only a consumed trial after the systemd health checks passed.
+set -eu
+[[ $(< /etc/slot) == B && -f /run/trial/device ]]
+grep -qw aurora_efi_guest=1 /proc/cmdline
+dev=$(< /run/trial/device)
+[[ $dev =~ ^vd[a-z]+$ && $(<"/sys/block/$dev/serial") == trial ]]
+[[ $(<"/sys/block/$dev/size") == 8 && $(<"/sys/block/$dev/ro") == 0 ]]
+cmp -s /run/trial/spent "/dev/$dev"
+dd if=/run/trial/good of="/dev/$dev" bs=4096 count=1 conv=fsync status=none
+cmp -s /run/trial/good "/dev/$dev"
+echo 'TRIAL committed'

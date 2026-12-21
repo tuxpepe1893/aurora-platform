@@ -1,0 +1,27 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced by the disposable guest initrd only. No new hash may come from
+# the trial disk. Only an explicit signed two-slot policy calls this code.
+select_trial() {
+    local node dev="" count=0
+    for node in /sys/block/vd*; do
+        [[ -r $node/serial && $(<"$node/serial") == trial ]] || continue
+        dev=${node##*/}
+        count=$((count+1))
+    done
+    [[ $count == 1 && $dev =~ ^vd[a-z]+$ ]] || return 1
+    [[ $(<"/sys/block/$dev/size") == 8 && $(<"/sys/block/$dev/ro") == 0 ]] || return 1
+    if cmp -s /etc/trial/good "/dev/$dev"; then
+        echo 'TRIAL confirmed'
+        return 0
+    fi
+    cmp -s /etc/trial/armed "/dev/$dev" || return 1
+    # Consume before attempting even a damaged candidate. The next boot
+    # uses A if verification, state unlock or the systemd test fails.
+    dd if=/etc/trial/spent of="/dev/$dev" bs=4096 count=1 conv=fsync status=none || return 1
+    cmp -s /etc/trial/spent "/dev/$dev" || return 1
+    mkdir /run/trial || return 1
+    cp /etc/trial/{spent,good} /run/trial/ || return 1
+    printf '%s\n' "$dev" >/run/trial/device || return 1
+    echo 'TRIAL consumed'
+}

@@ -28,6 +28,8 @@ mkdir system/var initrd/sysroot
 cp /usr/lib/os-release system/usr/lib/os-release
 mkdir -p system/usr/lib/systemd/system system/usr/libexec
 "$install_tool" -D "$work/system" -l -a /usr/lib/systemd/systemd /usr/lib/systemd/systemd-executor sync /usr/lib64/libkmod.so.2
+"$install_tool" -D "$work/system" -l -a cmp dd
+install -m755 "$here/trial-commit" system/usr/libexec/trial-commit
 install -m755 "$here/system-init" system/usr/libexec/rollback-check
 install -m644 "$here"/rollback{.target,-check.service} system/usr/lib/systemd/system/
 ln -s var/home system/home
@@ -119,6 +121,18 @@ boot() {
         devices+=(-drive "if=none,id=$id,format=raw,readonly=$access,file=$file"
                   -device "virtio-blk-pci,drive=$id,serial=$id")
     done
+    if [[ ${8:-absent} != absent ]]; then
+        access=off
+        if [[ ${9:-} == readonly ]]; then access=on; fi
+        devices+=(-drive "if=none,id=trial,format=raw,readonly=$access,file=$8"
+                  -device "virtio-blk-pci,drive=trial,serial=trial")
+        if [[ ${9:-} == fail-health || ${9:-} == duplicate ]]; then
+            local serial=fail-health
+            if [[ $9 == duplicate ]]; then serial=trial; fi
+            devices+=(-drive "if=none,id=injection,format=raw,readonly=on,file=extra.img"
+                      -device "virtio-blk-pci,drive=injection,serial=$serial")
+        fi
+    fi
     echo "Boot $name"
     timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
         "${cpu[@]}" -smp 2 -m 768 -no-user-config -nodefaults -no-reboot \
@@ -129,7 +143,7 @@ boot() {
         -device virtio-blk-pci,drive=esp,bootindex=1 "${devices[@]}" >"$name.log" 2>&1 ||
         { tail -c 3400 "$name.log"; exit 1; }
     grep -Fq "PASS EFI guest owner $release" "$name.log"
-    tr -d '\r' <"$name.log" | grep -E '^(REJECT|SKIP|VERIFIED|PASS systemd|REFUSED) ' >"$name.result"
+    tr -d '\r' <"$name.log" | grep -E '^(REJECT|SKIP|VERIFIED|PASS systemd|REFUSED|TRIAL) ' >"$name.result"
     cat "$name.result"
     diff -u <(printf '%b\n' "$want") "$name.result" || { tail -c 3200 "$name.log"; exit 1; }
 }
@@ -146,9 +160,12 @@ boot wrong-key A.img B.img B.tree state.img 'VERIFIED B\nREFUSED state unlock fa
 boot recovered A.img B.img B.tree state.img 'VERIFIED B\nPASS systemd B luks2=AABBAB'
 # Sign a second UKI that no longer authorizes A. This checks the allowlist
 # inside that UKI, not protection against replay of the first signed UKI.
+cp initrd/etc/roots both-roots
 grep '^B ' initrd/etc/roots >only-b
 mv only-b initrd/etc/roots
 publish
 boot retired A.img partial.img B.tree state.img 'REJECT B integrity\nREFUSED no verified system'
 boot final A.img B.img B.tree state.img 'VERIFIED B\nPASS systemd B luks2=AABBABB'
 echo 'PASS signed system rollback and encrypted persistent data'
+# shellcheck source=trial-cases
+source "$here/trial-cases"
