@@ -1,0 +1,126 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Build and boot a direct signed UKI with two authenticated root choices.
+set -euo pipefail
+[[ $EUID != 0 && $# -le 2 ]] || exit 2
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+platform=$(cd "$here/../../.." && pwd)
+release=$(uname -r)
+modules=/usr/lib/modules/$release
+verity=$(realpath -e "${1:-/usr/bin/veritysetup}")
+firmware_tools=
+if [[ $# == 2 ]]; then firmware_tools=$(realpath -e "$2"); fi
+work=$(mktemp -d /tmp/aurora-rollback.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+export HOME=$work TMPDIR=$work
+cd "$work"
+install_tool=/usr/lib/dracut/dracut-install
+for dir in initrd system; do
+    mkdir -p "$dir"/{dev,proc,sys,run,etc,tmp,usr/{bin,sbin,lib,lib64}}
+    for path in bin sbin lib lib64; do ln -s "usr/$path" "$dir/$path"; done
+    ln -s /proc/self/mounts "$dir/etc/mtab"
+    "$install_tool" -D "$work/$dir" -l -a bash mount umount grep systemctl uname
+done
+mkdir system/var initrd/sysroot
+cp /usr/lib/os-release system/usr/lib/os-release
+install -m755 "$here/system-init" system/usr/sbin/init
+install -m755 "$here/init" initrd/init
+"$install_tool" -D "$work/initrd" -l -a od dmsetup modprobe dd switch_root blkid
+"$install_tool" -D "$work/initrd" --kerneldir "$modules" -m virtio_pci dm_verity
+cp "$modules"/modules.{order,builtin,builtin.modinfo} "initrd/usr/lib/modules/$release/"
+depmod -b initrd "$release"
+mkdir state
+touch state/history
+mkfs.ext4 -q -d state -F state.img 16M
+blkid -p -s UUID -o value state.img >initrd/etc/state.uuid
+mkfs.ext4 -q -F other.img 16M
+for slot in B A; do
+    echo "$slot" >system/etc/slot
+    mkfs.ext4 -q -b 4096 -d system -O ^has_journal -E lazy_itable_init=0 -F "$slot.img" 12288
+    options=(--no-superblock --hash=sha256 --salt=- --data-block-size=4096 --hash-block-size=4096 "--root-hash-file=$slot.hash")
+    "$verity" format "${options[@]}" "$slot.img" "$slot.tree"
+    "$verity" verify "${options[@]}" "$slot.img" "$slot.tree"
+    printf '%s %s\n' "$slot" "$(<"$slot.hash")" >>initrd/etc/roots
+done
+[[ $(<A.hash) != "$(<B.hash)" ]]
+root=$work/build
+stub=/usr/lib/systemd/boot/efi/linuxaa64.efi.stub
+mkdir -p "$root"/{etc/aurora,etc/kernel,boot/efi,usr/lib/systemd/boot/efi} "$root/usr/lib/modules/$release"
+sed 's/^KEY_OWNER=aurora/KEY_OWNER=owner/' "$platform/secboot/secboot.conf" >"$root/etc/aurora/secboot.conf"
+cp /usr/lib/os-release "$root/etc/os-release"
+cp "$stub" "$root$stub"
+cp "$modules/vmlinuz" "$root$modules/vmlinuz"
+echo 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 ro' >"$root/etc/kernel/cmdline"
+cli=("$platform/secboot/aurora-secboot" --root "$root")
+"${cli[@]}" keys create
+keys=$root/var/lib/aurora/secboot/keys
+owner=2c66dc84-2cd9-4a23-8454-c38a6d92f6f6
+provision=virt-fw-vars
+if [[ -n $firmware_tools ]]; then
+    provision=$firmware_tools/usr/bin/virt-fw-vars
+    version=$(python3 -I -c 'import sys; print("python%d.%d" % sys.version_info[:2])')
+    export PYTHONPATH=$firmware_tools/usr/lib/$version/site-packages
+fi
+"$provision" --set-pk "$owner" "$keys/PK.crt" --add-kek "$owner" "$keys/KEK.crt" \
+    --add-db "$owner" "$keys/db.crt" --secure-boot --output-json vars.json
+unset PYTHONPATH
+mkfs.fat -C -F 32 esp.img 131072
+mmd -i esp.img ::/EFI ::/EFI/BOOT
+publish() {
+    (cd initrd && find . -print0 | cpio --null -o -H newc --owner=0:0) >"$root/boot/initramfs-$release.img"
+    "${cli[@]}" uki build "$release" --output /direct.efi
+    sbverify --cert "$keys/db.crt" "$root/direct.efi"
+    mcopy -o -i esp.img "$root/direct.efi" ::/EFI/BOOT/BOOTAA64.EFI
+}
+publish
+fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
+cpu=(-cpu max -accel tcg)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then cpu=(-cpu host -accel kvm); fi
+truncate -s 48M partial.img
+dd if=B.img of=partial.img bs=4096 count=4 conv=notrunc status=none
+boot() {
+    local name=$1 a=$2 b=$3 tree=$4 state=$5 want=$6
+    local -a devices=()
+    local spec id file access
+    for spec in "root-A:$a" tree-A:A.tree "root-B:$b" "tree-B:$tree" "persistent:$state"; do
+        id=${spec%%:*}
+        file=${spec#*:}
+        [[ $file != absent ]] || continue
+        access=on
+        if [[ $id == persistent ]]; then access=off; fi
+        devices+=(-drive "if=none,id=$id,format=raw,readonly=$access,file=$file"
+                  -device "virtio-blk-pci,drive=$id,serial=$id")
+    done
+    echo "Boot $name"
+    timeout -k 5s 120s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        "${cpu[@]}" -smp 2 -m 1536 -no-user-config -nodefaults -no-reboot \
+        -display none -nic none -serial stdio -monitor none \
+        -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
+        -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile=vars.json \
+        -drive if=none,id=esp,format=raw,readonly=on,file=esp.img \
+        -device virtio-blk-pci,drive=esp,bootindex=1 "${devices[@]}" >"$name.log" 2>&1 ||
+        { tail -c 1800 "$name.log"; exit 1; }
+    grep -Fq "PASS EFI guest owner $release" "$name.log"
+    tr -d '\r' <"$name.log" | grep -E '^(REJECT|SKIP|VERIFIED|PASS PID1|REFUSED) ' >"$name.result"
+    cat "$name.result"
+    diff -u <(printf '%b\n' "$want") "$name.result"
+}
+boot baseline A.img absent absent state.img 'SKIP B absent\nVERIFIED A\nPASS PID1 A state=A'
+boot interrupted A.img partial.img B.tree state.img 'REJECT B integrity\nVERIFIED A\nPASS PID1 A state=AA'
+boot upgraded A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AAB'
+boot cold A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AABB'
+boot stale-tree A.img B.img A.tree state.img 'REJECT B integrity\nVERIFIED A\nPASS PID1 A state=AABBA'
+boot neither partial.img partial.img B.tree state.img 'REJECT B integrity\nREJECT A integrity\nREFUSED no verified system'
+boot missing-state A.img B.img B.tree absent 'REFUSED missing writable state'
+boot wrong-state A.img B.img B.tree other.img 'REFUSED wrong state'
+boot recovered A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AABBAB'
+# Sign a second UKI that no longer authorizes A. This checks the allowlist
+# inside that UKI, not protection against replay of the first signed UKI.
+grep '^B ' initrd/etc/roots >only-b
+mv only-b initrd/etc/roots
+publish
+boot retired A.img partial.img B.tree state.img 'REJECT B integrity\nREFUSED no verified system'
+boot final A.img B.img B.tree state.img 'VERIFIED B\nPASS PID1 B state=AABBABB'
+echo 'PASS signed system rollback and persistent data'
