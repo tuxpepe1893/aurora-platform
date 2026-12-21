@@ -219,3 +219,50 @@ The experiment uses a writable guest ESP and a signed systemd-boot.
 Aurora's [direct UKI path](../../../secboot/README.md) does not install
 this loader. Neither the guest's recovery policy after confirmation
 nor its writable EFI state provides rollback protection on a Mac.
+
+## Automatic recovery with one direct UKI
+
+For the single-kernel experiment, use the dracut dependencies above.
+Run from the checkout root with about 2 GiB of temporary space.
+
+```sh
+tests/owner-boot/rollback/test --dracut --trial
+```
+
+One signed UKI stays at `EFI/BOOT/BOOTAA64.EFI` on a read-only guest
+ESP. Its initramfs includes two sets of partition IDs, two root hashes,
+the expected kernel release and a generation-specific trial policy.
+The writable 4 KiB test record selects between those signed options.
+The record supplies no kernel, command line, disk name or hash.
+
+The stock generator uses one root hash. In this mode a service in the
+signed initramfs chooses between two roots before calling
+`systemd-veritysetup attach`. The same mapping and encrypted mount
+checks run as in the single-root dracut test. The data area must
+verify in full before activation. Only explicit integrity failures
+permit trying the prior root. Other verification errors halt the boot.
+
+| Case | Required outcome |
+|---|---|
+| Baseline | A initializes the home marker. |
+| Late service failure in B | Spend the trial before verification, unlock the shared state and fail the guest health check. Restart into A within the same QEMU process. |
+| Cold start afterward | Select A again without rearming B. |
+| Healthy trial and cold start | Confirm B after checking and syncing the state. Keep B selected. |
+| Last block damaged after confirmation | Retire B, verify A and start A in the same boot. Restoring B alone must leave A selected. |
+| Torn record | Select A and preserve the torn bytes. |
+| Last block damaged on a new trial | Spend the trial, start A and leave B unconfirmed. |
+| Both roots damaged or wrong encrypted volume | Power off without opening data or changing its bytes. |
+
+The harness compares the ESP digest, trial record and ordered guest
+verdicts after every case. The successful boots leave the history
+`AAABBAAAA`. The negative cases check both encrypted disk digests.
+All eleven cases use the same signed image and firmware variable
+store. The late failure adds a twelfth kernel start.
+
+This requires the test disks, their GPT partitions and the record
+device to be present. Both systems share a kernel and initramfs.
+A missing disk, a broken UKI, a hung kernel or a later application
+failure needs separate recovery. Replaying an old record can change
+selection. This is a small guest health check with a disposable key.
+It provides no production key delivery, authenticated writable data,
+release floor, desktop health policy or physical Stage 2 fallback.

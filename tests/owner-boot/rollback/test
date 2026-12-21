@@ -5,11 +5,15 @@ set -euo pipefail
 [[ $EUID != 0 ]] || exit 2
 second=
 dracut_mode=no
+direct_mode=no
 if [[ ${1:-} == --dracut ]]; then
     dracut_mode=yes
     shift
 fi
-if [[ ${1:-} == --counted ]]; then
+if [[ $dracut_mode == yes && ${1:-} == --trial ]]; then
+    direct_mode=yes
+    shift
+elif [[ ${1:-} == --counted ]]; then
     [[ $# -ge 2 ]] || exit 2
     second=$(realpath -e "$2")
     [[ $second == */usr/lib/modules/"${second##*/}" && -f $second/vmlinuz ]]
@@ -129,6 +133,13 @@ fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
 if [[ $dracut_mode == yes ]]; then
     # shellcheck source=dracut-images
     source "$here/dracut-images"
+    if [[ $direct_mode == yes ]]; then
+        # shellcheck source=direct-build
+        source "$here/direct-build"
+        # shellcheck source=direct-cases
+        source "$here/direct-cases"
+        exit 0
+    fi
 fi
 if [[ -n $second ]]; then
     # shellcheck source=counted-cases

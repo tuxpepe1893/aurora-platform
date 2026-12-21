@@ -10,14 +10,53 @@ grep -qx Y /sys/module/module/parameters/sig_enforce
 grep -qx 1 /proc/sys/kernel/kexec_load_disabled
 sb=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c)
 [[ $((sb)) == 1 ]]
-[[ -f /run/systemd/generator/systemd-veritysetup@root.service ]]
-read -r slot hash left right </etc/expected-root
-[[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
-grep -qw "roothash=$hash" /proc/cmdline
+
+# Only an explicit integrity verdict permits attempting the other root.
+# An operational failure must stop the boot.
+verify_whole_root() {
+    local rc reason
+    if veritysetup verify "$data" "$tree" "$hash" >/run/verity-check 2>&1; then
+        return 0
+    else
+        rc=$?
+    fi
+    # A missing tool or an unreadable disk must never count as a refusal.
+    if [[ $rc == 2 ]] && grep -q '^Verification failed at position ' /run/verity-check; then
+        reason=integrity
+    elif [[ $rc == 1 ]] && grep -Fxq 'Verification of root hash failed.' /run/verity-check; then
+        reason=root-hash
+    else
+        cat /run/verity-check >&2
+        exit "$rc"
+    fi
+    printf '\nDRACUT refused %s %s\n' "$slot" "$reason"
+    return 1
+}
+
 sectors=98304
 if [[ -f /etc/expected-kernel ]]; then
     [[ $(< /proc/sys/kernel/osrelease) == "$(< /etc/expected-kernel)" ]]
 fi
+if [[ -f /etc/direct-init ]]; then
+    grep -qw aurora_direct_trial=1 /proc/cmdline
+    [[ ! -e /run/systemd/generator/systemd-veritysetup@root.service ]]
+    if [[ ${1:-} == direct ]]; then
+        exec >/dev/console 2>&1
+        # shellcheck source=direct-init
+        source /etc/direct-init
+        direct_root
+        exit 0
+    fi
+    choice=$(< /run/direct-slot)
+    [[ $choice == A || $choice == B ]]
+    read -r slot hash left right <"/etc/expected-$choice"
+    [[ $slot == "$choice" ]]
+else
+    [[ -f /run/systemd/generator/systemd-veritysetup@root.service ]]
+    read -r slot hash left right </etc/expected-root
+    grep -qw "roothash=$hash" /proc/cmdline
+fi
+[[ $slot =~ ^[AB]$ && $hash =~ ^[a-f0-9]{64}$ ]]
 if [[ -f /etc/guest-desktop ]]; then
     [[ $(< /proc/sys/kernel/osrelease) == "$(< /etc/guest-desktop)" ]]
     grep -qw enforcing=1 /proc/cmdline
@@ -42,21 +81,7 @@ if [[ ${1:-} == precheck ]]; then
         source /etc/counted-init
         check_loader precheck
     fi
-    if veritysetup verify "$data" "$tree" "$hash" >/run/verity-check 2>&1; then
-        exit 0
-    else
-        rc=$?
-    fi
-    # A missing tool or an unreadable disk must never count as a refusal.
-    if [[ $rc == 2 ]] && grep -q '^Verification failed at position ' /run/verity-check; then
-        reason=integrity
-    elif [[ $rc == 1 ]] && grep -Fxq 'Verification of root hash failed.' /run/verity-check; then
-        reason=root-hash
-    else
-        cat /run/verity-check >&2
-        exit "$rc"
-    fi
-    printf '\nDRACUT refused %s %s\n' "$slot" "$reason"
+    if verify_whole_root; then exit 0; fi
     if [[ -f /etc/counted-init ]]; then
         recover_counted "$slot"
     fi

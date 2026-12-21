@@ -4,14 +4,11 @@
 # authorizes exactly the same pair as the first, now under a trial policy.
 : "${here:?}" "${install_tool:?}" "${work:?}"
 cp both-roots initrd/etc/roots
-mkdir initrd/etc/trial
 install -m644 "$here/trial-init" initrd/etc/trial-init
 "$install_tool" -D "$work/initrd" -l -a cmp cp mkdir
-generation=$(< /proc/sys/kernel/random/uuid)
-pair="$generation $(< B.hash) $(< A.hash) $(< initrd/etc/state.uuid)"
-for status in armed spent good; do
-    printf '%4096s' "trial-v1 $status $pair" >"initrd/etc/trial/$status"
-done
+# shellcheck source=trial-records
+source "$here/trial-records"
+make_trial_records initrd
 publish
 # Host checks every record byte after QEMU exits. No signed image or
 # policy changes between a failed trial and its next boot.

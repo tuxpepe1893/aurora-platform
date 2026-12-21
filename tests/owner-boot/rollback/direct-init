@@ -1,0 +1,50 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced by verify-guest only in the disposable direct UKI.
+direct_root() {
+    local trial=no
+    [[ $0 == /usr/libexec/verify-guest && ! -e /dev/mapper/root && ! -e /sysroot/etc/slot ]]
+    [[ $(< /sys/block/vdf/serial) == trial && $(< /sys/block/vdf/size) == 8 ]]
+    [[ $(< /sys/block/vdf/ro) == 0 ]]
+    # Separate the trial verdict from systemd console control sequences.
+    echo
+    # shellcheck source=trial-init
+    source /etc/trial-init
+    if select_trial; then
+        if [[ -f /run/trial/device ]]; then trial=yes; fi
+    else
+        echo 'TRIAL fallback'
+        activate_direct A
+        return
+    fi
+    activate_direct B
+}
+
+activate_direct() {
+    local slot hash left right data tree
+    read -r slot hash left right <"/etc/expected-$1"
+    [[ $slot == "$1" && $hash =~ ^[a-f0-9]{64}$ ]]
+    data=/dev/disk/by-partuuid/$left
+    tree=/dev/disk/by-partuuid/$right
+    [[ -b $data && -b $tree ]]
+    printf '\nDRACUT direct %s secure-boot=1\n' "$slot"
+    if verify_whole_root; then
+        /usr/lib/systemd/systemd-veritysetup attach root "$data" "$tree" "$hash"
+        printf '%s\n' "$slot" >/run/direct-slot
+        if [[ $slot == B && $trial == yes ]]; then
+            # Only the charged trial may reboot after a health failure.
+            mkdir -p /run/systemd/system/rollback-check.service.d
+            printf '[Unit]\nFailureAction=reboot-force\n' >/run/systemd/system/rollback-check.service.d/trial.conf
+        fi
+        return
+    fi
+    [[ $slot == B ]] || exit 1
+    # Confirmed B has no outstanding trial. Persist retirement before
+    # activating A so restoring the bytes alone cannot retry B.
+    if [[ $trial == no ]]; then
+        cmp -s /etc/trial/good /dev/vdf
+        dd if=/etc/trial/spent of=/dev/vdf bs=4096 count=1 conv=fsync status=none
+    fi
+    cmp -s /etc/trial/spent /dev/vdf
+    activate_direct A
+}

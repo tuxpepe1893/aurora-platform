@@ -1,0 +1,12 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Bind the disposable records to this system pair and encrypted data.
+make_trial_records() {
+    local generation pair status
+    mkdir "$1/etc/trial"
+    generation=$(< /proc/sys/kernel/random/uuid)
+    pair="$generation $(< B.hash) $(< A.hash) $(< initrd/etc/state.uuid)"
+    for status in armed spent good; do
+        printf '%4096s' "trial-v1 $status $pair" >"$1/etc/trial/$status"
+    done
+}
