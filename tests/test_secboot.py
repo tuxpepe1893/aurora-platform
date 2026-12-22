@@ -166,6 +166,16 @@ class TempCase(unittest.TestCase):
 
 
 class OwnerToolTests(TempCase):
+    def test_fedora_kernel_only_releases(self):
+        old = '7.3.0-84.fc45.aurora.aarch64'
+        self.assertTrue(sb.newer_fedora_kernel('7.3.0-86.fc45.aurora.aarch64', old))
+        self.assertTrue(sb.newer_fedora_kernel('7.3.0-100.fc45.aurora.aarch64', old))
+        for version in (OLD, old, old.replace('84', '83'), old.replace('84', '084'),
+                        old.replace('aurora', 'something-else'), old.replace('84', '86/..'),
+                        '7.3.0-86.fc45.aurora.x86_64', 'unknown', None, 1):
+            self.assertFalse(sb.newer_fedora_kernel(version, old))
+        self.assertFalse(sb.newer_fedora_kernel(old, 'unknown'))
+
     def test_signer_coexists_with_distribution(self):
         system = sb.System(self.tmp)
         args = type('Args', (), {'aura_dir': self.tmp})()
@@ -2530,9 +2540,10 @@ class Stage1Tests(TempCase):
         for field in ('security-version', 'key-id'):
             shutil.copyfile(node / 'measurement@0' / field, node / 'measurement@1' / field)
 
-    def committed_trial(self, legacy=False):
+    def committed_trial(self, legacy=False, kernel=KVER):
         fx = self.ready(chip='t8132', board='j715')
-        for args in (('keys', 'create'), ('uki', 'build', KVER), ('enable',)):
+        (fx.root / 'proc/sys/kernel/osrelease').write_text(kernel + '\n')
+        for args in (('keys', 'create'), ('uki', 'build', kernel), ('enable',)):
             check = fx.run(*args)
             self.assertEqual(check.returncode, 0, check.stderr)
         boot = fx.esp / sb.STAGE2_CONFINED
@@ -2557,9 +2568,9 @@ class Stage1Tests(TempCase):
         self.payload_measurements(fx, node, body)
         path = sb.STAGE2_CONFINED + '.next'
         (node.parent / 'aurora,trial').write_bytes(path.encode() + b'\0')
-        details = {'path': path, 'kernel': KVER, 'sha256': hashlib.sha256(image).hexdigest(),
+        details = {'path': path, 'kernel': kernel, 'sha256': hashlib.sha256(image).hexdigest(),
                    'previous_sha256': hashlib.sha256(previous.read_bytes()).hexdigest(),
-                   'dtb_offset': len(body) - len(sb.payload_region(body)) + 4096, 'generation': 'test'}
+                   'dtb_offset': len(body) - len(sb.payload_region(body)) + 4096, 'generation': 1}
         boot.with_suffix('.bin.next.json').write_text(json.dumps(details))
         ledger = fx.root / 'var/lib/aurora-stage2/attempts' / details['sha256']
         ledger.parent.mkdir(parents=True)
@@ -2630,6 +2641,92 @@ class Stage1Tests(TempCase):
         self.assertTrue(report['active']['payloads_enforced'])
         self.assertTrue(report['fallback']['uki_verified'])
         self.assertFalse(report['fallback']['payloads_enforced'])
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_preflight_kernel_only_update(self):
+        fx, boot, ledger, node = self.committed_trial(kernel=OLD)
+        self.preflight(fx)
+        receipt = boot.with_suffix('.bin.next.json')
+        records = (boot, boot.with_suffix('.bin.prev'), receipt, ledger)
+        before = {path: path.read_bytes() for path in records}
+        modules = fx.root / 'usr/lib/modules' / KVER
+        image = modules / 'vmlinuz'
+        initrd = fx.root / f'boot/initramfs-{KVER}.img'
+        abi = modules / 'dtb-abi'
+        abi.write_bytes(b'1\n')
+        dtb = modules / 'dtb/apple/t8132-j715.dtb'
+        dtb.parent.mkdir(parents=True)
+        dtb.write_bytes(sb.payload_region(boot.read_bytes())[4096:4096 + 64])
+        (fx.root / 'proc/sys/kernel/osrelease').write_text(KVER + '\n')
+        loader = fx.esp / sb.BOOT_LOADER
+        measurement = node / 'measurement@4/sha256'
+
+        def install(uname=KVER, extra=()):
+            # Give the fake signer a PE with real offsets and section lengths.
+            parts = [('.uname', uname.encode() + b'\0'), ('.linux', image.read_bytes()),
+                     ('.initrd', initrd.read_bytes()), *extra]
+            data = bytearray(fake_pe([name for name, _ in parts]))
+            for i, (_, value) in enumerate(parts):
+                struct.pack_into('<IIII', data, len(fake_pe([])) + 40 * i + 8,
+                                 len(value), 0, len(value), len(data))
+                data.extend(value)
+            unsigned = fx.base / 'unsigned.efi'
+            unsigned.write_bytes(data)
+            subprocess.run([fx.bin / 'sbsign', '--cert', fx.keys / 'db.crt', '--output', loader, unsigned],
+                           env=fx.env, check=True)
+            measurement.write_bytes(hashlib.sha256(loader.read_bytes()).digest())
+
+        install()
+        self.preflight(fx, 'trial boot')
+        (node.parent / 'aurora,trial').unlink()
+        self.preflight(fx)
+        for path in (ledger, receipt):
+            path.write_text(json.dumps(dict(json.loads(before[path]), generation=True)))
+            self.preflight(fx, 'DT ABI generation')
+            path.write_bytes(before[path])
+        for path in (ledger, receipt):
+            path.write_text(json.dumps(dict(json.loads(before[path]), dtb_offset=1)))
+        self.preflight(fx, 'DTB offset')
+        for path in (ledger, receipt):
+            path.write_bytes(before[path])
+        for path, bad, reason in ((image, b'another kernel', 'installed running kernel'),
+                                  (initrd, b'another initramfs', 'installed initramfs'),
+                                  (dtb, b'another tree', 'signed and measured DTB'),
+                                  (abi, b'2\n', 'DT ABI'), (ledger, b'{}', 'committed attempt'),
+                                  (measurement, bytes(32), 'verified u-boot'),
+                                  (measurement, b'x' * 32, 'differs from the UKI'),
+                                  (node / 'measurement@2/sha256', b'x' * 32, 'measured DTB'),
+                                  (node / 'measurement@0/sha256', b'x' * 32, 'Stage 1 measurement'),
+                                  (fx.root / sb.BOOT_SECURITY[1:] / 'advisory', b'1', 'strict SEP')):
+            with self.subTest(path=path):
+                old = path.read_bytes()
+                path.write_bytes(bad)
+                self.preflight(fx, reason)
+                path.write_bytes(old)
+        shutil.copytree(node / 'measurement@4', node / 'measurement@5')
+        self.preflight(fx, 'exactly one measured EFI')
+        (node / 'measurement@5/component').write_bytes(b'other\0')
+        (node / 'measurement@5/policy').write_bytes(b'audit\0')
+        self.preflight(fx, 'all measurements')
+        shutil.rmtree(node / 'measurement@5')
+        alternate = fx.root / 'sys/firmware/devicetree/base/chosen/aurora,trial'
+        alternate.parent.mkdir(parents=True)
+        alternate.symlink_to('missing')
+        self.preflight(fx, 'trial boot')
+        alternate.unlink()
+        for marker in (fx.esp / 'aura-try', boot.with_suffix('.bin.next'), boot.parent / 'ctxr.pin'):
+            marker.touch()
+            self.preflight(fx, 'unresolved')
+            marker.unlink()
+        install(uname=OLD)
+        self.preflight(fx, 'does not name the running kernel')
+        install(extra=[('.linux', image.read_bytes())])
+        self.preflight(fx, 'ambiguous')
+        install(extra=[('.profile', b'ID=secondary')])
+        self.preflight(fx, 'single-profile')
+        install()
+        self.preflight(fx)
+        self.assertEqual(before, {path: path.read_bytes() for path in records})
 
     def test_stage2_hook(self):
         fx = self.ready()

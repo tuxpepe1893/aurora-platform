@@ -170,9 +170,18 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
   This needs read access to `KEY_DIR/stage2.pub`, the ESP named by the device tree, the updater's
   committed attempt under `/var/lib/aurora-stage2/attempts` and the kernel's boot evidence.
   Only the public key is used. Verification works on temporary copies.
-  The retained `.next.json` must match the attempt, running kernel and both installed Stage 2 files.
-  A surviving `aurora,trial` property is expected on the commit boot. Any pending `.next`,
+  The retained `.next.json` must match the committed attempt and both installed Stage 2 files.
+  On the trial boot its kernel must match the running kernel, even after commit while
+  `aurora,trial` still names that trial. Any pending `.next`,
   `aura-try`, CTXR pin, temporary pin or interrupted rotation blocks the check.
+  A later Fedora kernel update can leave Stage 2 byte-for-byte unchanged. Keep the original
+  receipt and attempt. Without a trial property, a newer AArch64 kernel or numeric RPM release
+  can pass only when U-Boot verified exactly one EFI image and it matches the installed UKI.
+  Its single profile must use the Stage 2 device tree. Its `.uname`, `.linux` and `.initrd`
+  must match the running release, `/usr/lib/modules/<release>/vmlinuz` and
+  `/boot/initramfs-<release>.img`. The module tree's `dtb-abi` must match the recorded
+  generation and the board DTB under `dtb/apple` must match the signed, measured DTB.
+  A downgrade, a build renamed at the same release or missing evidence blocks this path.
   Both images must enforce signed payloads and verify the same installed UKI. As the enrolled floor
   is private, the fallback must carry at least the active security version. The active image must
   match the enforced measurements. Linux must show lockdown and EFI Secure Boot outside setup mode.

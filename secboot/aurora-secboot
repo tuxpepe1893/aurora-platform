@@ -369,17 +369,12 @@ def newest(versions):
 
 # --- PE inspection ----------------------------------------------------------------------------
 
-def pe_info(path):
-    """Return (sections, signed) for a PE file, or None if it is not one."""
-    try:
-        with open(path, 'rb') as f:
-            data = f.read(1 << 16)
-    except OSError:
-        return None
+def pe_headers(data):
+    """PE section headers and presence of a signature table. This does not verify a signature."""
     if len(data) < 0x40 or data[:2] != b'MZ':
         return None
     pe = struct.unpack_from('<I', data, 0x3c)[0]
-    if pe + 24 > len(data) or data[pe:pe + 4] != b'PE\0\0':
+    if pe + 26 > len(data) or data[pe:pe + 4] != b'PE\0\0':
         return None
     nsec, = struct.unpack_from('<H', data, pe + 6)
     optsize, = struct.unpack_from('<H', data, pe + 20)
@@ -390,13 +385,21 @@ def pe_info(path):
     if dd + 5 * 8 <= opt + optsize and dd + 5 * 8 <= len(data):
         _, size = struct.unpack_from('<II', data, dd + 4 * 8)
         signed = size > 0
-    sections = []
     s = opt + optsize
-    for i in range(nsec):
-        if s + 40 * (i + 1) > len(data):
-            break
-        sections.append(data[s + 40 * i:s + 40 * i + 8].rstrip(b'\0').decode(errors='replace'))
-    return sections, signed
+    if optsize < 2 or s + nsec * 40 > len(data):
+        return None
+    return [struct.unpack_from('<8sIIII', data, s + 40 * i) for i in range(nsec)], signed
+
+
+def pe_info(path):
+    """Return (sections, signed) for a PE file, or None if it is not one."""
+    try:
+        with open(path, 'rb') as f:
+            info = pe_headers(f.read(1 << 16))
+    except OSError:
+        return None
+    if info:
+        return [h[0].rstrip(b'\0').decode(errors='replace') for h in info[0]], info[1]
 
 
 def is_uki(path):
@@ -2094,6 +2097,8 @@ def check_enforcing_boot(top, entries, data, loader, kid, secver):
 
 
 def preflight_bytes(path, limit):
+    if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
+        raise Refusal(f'unexpected symlink in parent directory of {path}.')
     f = open_regular(path, 'preflight input')
     if f is None:
         raise Refusal(f'missing preflight input {path}.')
@@ -2120,21 +2125,93 @@ def trial_record(path):
     return record
 
 
-def check_committed_images(sysobj, esp, target, active, fallback):
+def newer_fedora_kernel(running, committed):
+    """Compare numeric kernel and RPM releases. A flavour or architecture change alone is not an upgrade."""
+    def release(version):
+        if isinstance(version, str) and len(version) <= 128:
+            match = re.fullmatch(r'([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)(?:\.[A-Za-z0-9_+-]+)+\.aarch64', version)
+            if match:
+                return match[1]
+
+    new, old = release(running), release(committed)
+    return bool(new and old and vercmp(new, old) > 0)
+
+
+def check_committed_images(sysobj, esp, target, active, fallback, kernel):
     """The Fedora updater retains .next.json and records the result on the root filesystem."""
     digest = hashlib.sha256(active).hexdigest()
     details = trial_record(target + '.next.json')
     attempt = trial_record(sysobj.path('/var/lib/aurora-stage2/attempts/' + digest))
     path = os.path.relpath(target, esp) + '.next'
-    kernel = sysobj.running_kernel()
-    if ('result' in details or not kernel or details.get('kernel') != kernel or details.get('path') != path
+    if ('result' in details or not kernel or details.get('path') != path
             or details.get('sha256') != digest or details.get('previous_sha256') != hashlib.sha256(fallback).hexdigest()
             or attempt != dict(details, result='committed')):
-        raise Refusal('the Stage 2 receipt and committed attempt must match both images and the running kernel.')
+        raise Refusal('the Stage 2 receipt and committed attempt must match both images.')
     # The property survives commit for the rest of the trial boot.
     trial = dt_str(sysobj, '/chosen/aurora,trial')
     if trial is not None and trial != path:
         raise Refusal('the booted trial path differs from the committed Stage 2.')
+    if details.get('kernel') != kernel:
+        if not newer_fedora_kernel(kernel, details.get('kernel')):
+            raise Refusal('the running kernel does not match the trial or a newer Fedora release.')
+        # JSON true and 1 compare equal in Python. Require the updater's
+        # integer fields on both sides before relying on them.
+        if any(type(record.get(key)) is not int for record in (details, attempt)
+               for key in ('generation', 'dtb_offset')):
+            raise Refusal('invalid DT ABI generation or offset in the committed attempt or receipt.')
+        # Only a later, ordinary boot can reuse the committed images. Check
+        # both DT views including empty, unreadable or malformed properties.
+        for root in DT_ROOTS:
+            try:
+                os.lstat(sysobj.path(root + '/chosen/aurora,trial'))
+            except FileNotFoundError:
+                continue
+            raise Refusal('the running kernel must match the receipt on the trial boot.')
+    return details
+
+
+def check_kernel_update(sysobj, kernel, details, active, uki, entries, read_input):
+    """Bind a newer Fedora kernel to an unchanged Stage 2 after check_enforcing_boot."""
+    # That check matches the loader to a verified EFI image and the one
+    # measured DTB to the signed set. Require an unambiguous direct UKI boot.
+    if sum(e['stage'] == 'u-boot' and e['component'] == 'efi-image' for e in entries) != 1:
+        raise Refusal('a kernel-only update requires exactly one measured EFI image.')
+    if any(e['policy'] != 'enforce' or e['verdict'] != 'verified' for e in entries):
+        raise Refusal('a kernel-only update requires all measurements to be enforced and verified.')
+    info = pe_headers(uki)
+    if not info or not info[1]:
+        raise Refusal('missing signed UKI headers.')
+    parts = {}
+    for name, size, _, raw, offset in info[0]:
+        name = name.rstrip(b'\0')
+        if name in (b'.profile', b'.dtb', b'.dtbauto') or b'\0' in name:
+            raise Refusal('expected a single-profile UKI using the Stage 2 DTB.')
+        if name not in (b'.uname', b'.linux', b'.initrd'):
+            continue
+        if name in parts or not 0 < size <= raw or offset + raw > len(uki):
+            raise Refusal('ambiguous or invalid UKI kernel sections.')
+        parts[name] = memoryview(uki)[offset:offset + size]
+    if parts.get(b'.uname') not in (kernel.encode(), kernel.encode() + b'\0'):
+        raise Refusal('the measured UKI does not name the running kernel.')
+    modules = sysobj.path('/usr/lib/modules/' + kernel)
+    if parts.get(b'.linux') != read_input(modules + '/vmlinuz', 256 << 20):
+        raise Refusal('the measured UKI differs from the installed running kernel.')
+    if parts.get(b'.initrd') != read_input(sysobj.path(f'/boot/initramfs-{kernel}.img'), 256 << 20):
+        raise Refusal('the measured UKI differs from the installed initramfs.')
+    generation = details['generation']
+    abi = read_input(modules + '/dtb-abi', 32)
+    expected = str(generation).encode()
+    if generation < 0 or abi not in (expected, expected + b'\n'):
+        raise Refusal('the running kernel DT ABI differs from the committed Stage 2.')
+    if details['dtb_offset'] != len(active) - len(payload_region(active)) + 4096:
+        raise Refusal('the committed DTB offset differs from the signed Stage 2.')
+    chip, board = soc(sysobj)
+    if not chip or not board:
+        raise Refusal('cannot select the running kernel DTB for this board.')
+    dtb = read_input(f'{modules}/dtb/apple/t{chip:04x}-{board}.dtb', 16 << 20)
+    measured = [e['sha256'] for e in entries if e['stage'] == 'stage2' and e['component'] == 'dtb']
+    if measured != [hashlib.sha256(dtb).hexdigest()]:
+        raise Refusal('the running kernel board DTB differs from the signed and measured DTB.')
 
 
 def owner_boot_files(sysobj, cfg, args, report, work):
@@ -2146,21 +2223,23 @@ def owner_boot_files(sysobj, cfg, args, report, work):
     check_trial_markers(esp, target, committed=True)
     snapshots = {}
 
-    def snapshot(path, name, limit):
-        if os.path.realpath(os.path.dirname(path)) != os.path.dirname(path):
-            raise Refusal(f'unexpected symlink in parent directory of {path}.')
+    def read_input(path, limit):
         data = preflight_bytes(path, limit)
+        snapshots[path] = (limit, hashlib.sha256(data).digest())
+        return data
+
+    def snapshot(path, name, limit):
+        data = read_input(path, limit)
         dest = os.path.join(work, name)
         with open(dest, 'xb') as f:
             f.write(data)
-        snapshots[path] = (limit, hashlib.sha256(data).digest())
         return dest, data
 
     pub, public = snapshot(os.path.join(sysobj.key_dir(cfg), 'stage2.pub'), 'stage2.pub', 32)
     if len(public) != 32:
         raise Refusal('stage2.pub must be 32 bytes.')
     kid = stage2_key_id(public)
-    loader = snapshot(os.path.join(esp, BOOT_LOADER), 'BOOTAA64.EFI', 256 << 20)[0]
+    loader, uki = snapshot(os.path.join(esp, BOOT_LOADER), 'BOOTAA64.EFI', 256 << 20)
     if not is_uki(loader):
         raise Refusal('the installed EFI loader is not a UKI.')
     images = {}
@@ -2178,8 +2257,9 @@ def owner_boot_files(sysobj, cfg, args, report, work):
             signed_components(payload_region(data[:read_trailer(data)[0]])[4096:])
         report[role] = {'security_version': sv, 'payloads_enforced': enforcing, 'uki_verified': True}
         images[role] = data
-    check_committed_images(sysobj, esp, target, images['active'], images['fallback'])
-    report['committed'] = True
+    kernel = sysobj.running_kernel()
+    details = check_committed_images(sysobj, esp, target, images['active'], images['fallback'], kernel)
+    report['committed'] = details['kernel'] == kernel
     # Stage 1's private floor is unknown. Its verified version is a conservative bound.
     sv = report['active']['security_version']
     if report['fallback']['security_version'] < sv:
@@ -2190,11 +2270,18 @@ def owner_boot_files(sysobj, cfg, args, report, work):
         raise Refusal('Stage 1 did not enforce verification with this owner key.')
     if report['active']['payloads_enforced']:
         check_enforcing_boot(top, entries, images['active'], loader, kid, sv)
+    if details['kernel'] != kernel:
+        if report['issues']:
+            raise Refusal('a kernel-only update requires a fully verified boot and fallback.')
+        check_kernel_update(sysobj, kernel, details, images['active'], uki, entries, read_input)
     for path, (limit, digest) in snapshots.items():
         if hashlib.sha256(preflight_bytes(path, limit)).digest() != digest:
             raise Refusal(f'{path} changed during preflight.')
-    check_committed_images(sysobj, esp, target, images['active'], images['fallback'])
+    current = check_committed_images(sysobj, esp, target, images['active'], images['fallback'], kernel)
+    if current != details or sysobj.running_kernel() != kernel:
+        raise Refusal('the committed trial or running kernel changed during preflight.')
     check_trial_markers(esp, target, committed=True)
+    report['committed'] = True
 
 
 def cmd_stage2_preflight(sysobj, cfg, args):
