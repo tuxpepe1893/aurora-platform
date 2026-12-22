@@ -1,0 +1,64 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# PID 1 in the state-only QEMU experiment. All data here is disposable.
+set -euo pipefail
+[[ $$ == 1 && $EUID == 0 ]]
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs tmpfs /run
+exec </dev/console >/dev/console 2>&1
+trap 'echo "STATE failure at line $LINENO"' ERR
+cmdline=$(< /proc/cmdline)
+[[ $cmdline == *' aurora_disposable_state='* ]]
+stage=${cmdline#*aurora_disposable_state=}
+stage=${stage%% *}
+case "$stage" in
+    initialize|update) ro=0 ;;
+    damaged|restore) ro=1 ;;
+    *) exit 1 ;;
+esac
+for driver in virtio_pci dm_crypt dm_integrity authenc; do modprobe "$driver"; done
+[[ $(< /sys/block/vda/serial) == disposable-state && $(< /sys/block/vda/size) == 524288 ]]
+[[ $(< /sys/block/vda/ro) == "$ro" ]]
+[[ $(< /sys/block/vdb/serial) == test-key && $(< /sys/block/vdb/size) == 1 && $(< /sys/block/vdb/ro) == 1 ]]
+options=(--type luks2 --key-file /dev/vdb)
+if [[ $stage == initialize ]]; then
+    cryptsetup luksFormat --batch-mode "${options[@]}" --pbkdf-memory 65536 \
+        --cipher aes-xts-plain64 --key-size 512 --sector-size 4096 --integrity hmac-sha256 /dev/vda
+fi
+if [[ $ro == 1 ]]; then options+=(--readonly); fi
+cryptsetup open "${options[@]}" /dev/vda state
+[[ $(< /sys/block/dm-1/dm/name) == state && $(< /sys/block/dm-1/ro) == "$ro" ]]
+dmsetup status --target integrity | grep -q ' integrity '
+dmsetup status state | grep -q ' crypt '
+if [[ $stage == initialize ]]; then mkfs.ext4 -q /dev/dm-1; fi
+
+# A successful LUKS open alone doesn't validate encrypted file data.
+if dd if=/dev/dm-1 of=/dev/null bs=1M status=none 2>/run/scan; then
+    [[ $stage != damaged ]]
+    flags=rw,nosuid,nodev,noexec
+    if [[ $ro == 1 ]]; then flags=ro,noload,nosuid,nodev,noexec; fi
+    mount -t ext4 -o "$flags" /dev/dm-1 /state
+    echo 'STATE mounted'
+    case "$stage" in
+        initialize) echo first >/state/marker ;;
+        update)
+            [[ $(< /state/marker) == first ]]
+            echo second >/state/marker
+            ;;
+        restore) [[ $(< /state/marker) == second ]] ;;
+        *) exit 1 ;;
+    esac
+    sync
+    umount /state
+else
+    [[ $stage == damaged ]]
+    grep -q 'Input/output error' /run/scan
+    dmesg | grep 'INTEGRITY AEAD ERROR'
+fi
+cryptsetup close state
+[[ ! -e /sys/block/dm-1 && ! -e /sys/block/dm-0 ]]
+echo "PASS authenticated state $stage"
+systemctl --force --force poweroff
