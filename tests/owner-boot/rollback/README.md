@@ -271,3 +271,47 @@ The [GNOME trial](../desktop/README.md#one-shot-gnome-trial) reuses the
 signed selection policy and case matrix with dracut, a console unlock
 and a real desktop session. The [state experiment](../state/README.md)
 tests authenticated writable data separately.
+
+## Signed trial with authenticated writable data
+
+This optional small guest uses the [desktop console](../desktop/trial-console)
+and both verified roots. Enable it only with disposable data. The kernel
+must support dm-snapshot, a RAM disk (brd), dm-integrity, authenc,
+AES-XTS and HMAC-SHA256. Install OpenSSL and allow about 3 GiB of
+temporary space. Cryptsetup describes the
+[experimental LUKS2 integrity option](https://man7.org/linux/man-pages/man8/cryptsetup-luksFormat.8.html).
+
+```sh
+tests/owner-boot/rollback/test --dracut --trial --authenticated
+```
+
+The provisioning VM initializes an encrypted 256 MiB disk with sector
+tags. The runner replaces the temporary provisioning key with a random
+disposable passphrase and removes the key disk. It answers the signed
+guest only after verification and the matching unlock event. No signed
+guest receives a key drive.
+
+The preflight reads the full decrypted device before mounting it. A
+read-only crypt mapping alone still allows the lower integrity layer
+to update its journal. A private [device-mapper snapshot](https://docs.kernel.org/admin-guide/device-mapper/snapshot.html)
+redirects those preflight writes to a 32 MiB RAM disk. The guest checks
+the mapping stack, encryption and integrity profile, and snapshot
+status. It discards the snapshot without merging. Only a successful scan
+permits reopening the virtual volume for writes and checking its profile
+again. A failed check stops startup. Both slots depend on the same data.
+
+In addition to the eleven direct trials, the runner changes one 4 KiB
+region of a private copy of the shared volume. Trial B and fallback A
+must each report an authenticated I/O error before mounting it. A
+matching UUID and test passphrase on a separate ordinary LUKS volume
+must fail the profile check. All refusals must preserve the bytes of
+the presented volume and the good copy. The runner reattaches the good
+disk explicitly. A must read the original home marker, keep B spent and
+leave the final history `AAABBAAAAA`. The extra cases bring this run
+to 15 scenarios across 16 signed kernel starts, plus provisioning.
+
+The root images contain a minimal systemd target. This test does not run
+GNOME, use Apple hardware key delivery, prove journal recovery after a
+crash or prevent replay of older valid data. The snapshot isolates
+preflight writes and assumes the hypervisor holds the underlying image
+stable between the scan and the writable open.

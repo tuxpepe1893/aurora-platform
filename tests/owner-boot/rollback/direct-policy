@@ -22,8 +22,9 @@ make_trial_records "$dir"
 unit=$dir/usr/lib/systemd/system/systemd-veritysetup@root.service
 rm "$unit.d/precheck.conf"
 devices='dev-vdb1.device dev-vdb2.device'
-if [[ -f $dir/etc/guest-desktop ]]; then
-    # The desktop prompts on the console and has no test-key disk.
+if [[ -f $dir/etc/guest-desktop || -f $dir/etc/guest-integrity ]]; then
+    # Both the desktop and authenticated-state trial use the console.
+    touch "$dir/etc/guest-console"
     devices+=' dev-vdd1.device dev-vdd2.device dev-vde.device'
 else
     devices+=' dev-vde1.device dev-vde2.device dev-vdf.device'

@@ -4,7 +4,7 @@
 direct_root() {
     local trial=no record=vdf
     [[ $0 == /usr/libexec/verify-guest && ! -e /dev/mapper/root && ! -e /sysroot/etc/slot ]]
-    if [[ -f /etc/guest-desktop ]]; then record=vde; fi
+    if [[ -f /etc/guest-console ]]; then record=vde; fi
     [[ $(< "/sys/block/$record/serial") == trial && $(< "/sys/block/$record/size") == 8 ]]
     [[ $(< "/sys/block/$record/ro") == 0 ]]
     # Separate the trial verdict from systemd console control sequences.

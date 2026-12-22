@@ -12,13 +12,25 @@ exec </dev/console >/dev/console 2>&1
 grep -qw aurora_disposable_setup=1 /proc/cmdline
 modprobe virtio_pci
 modprobe dm_crypt
-[[ $(< /sys/block/vda/serial) == setup-state && $(< /sys/block/vda/size) == 131072 ]]
+[[ $(< /sys/block/vda/serial) == setup-state && $(< /sys/block/vda/ro) == 0 ]]
 [[ $(< /sys/block/vdb/serial) == test-key && $(< /sys/block/vdb/size) == 1 && $(< /sys/block/vdb/ro) == 1 ]]
+disk=/dev/dm-0
+if [[ -f /etc/guest-integrity ]]; then
+    [[ $(< /sys/block/vda/size) == 524288 ]]
+    modprobe dm_integrity
+    modprobe authenc
+    cryptsetup luksFormat --batch-mode --type luks2 --uuid "$(< /etc/state.uuid)" \
+        --pbkdf-memory 65536 --key-file /dev/vdb --cipher aes-xts-plain64 \
+        --key-size 512 --sector-size 4096 --integrity hmac-sha256 /dev/vda
+    disk=/dev/dm-1
+else
+    [[ $(< /sys/block/vda/size) == 131072 ]]
+fi
 [[ $(cryptsetup luksUUID /dev/vda) == "$(< /etc/state.uuid)" ]]
 cryptsetup open --type luks2 --key-file /dev/vdb /dev/vda disposable
-[[ $(< /sys/block/dm-0/dm/name) == disposable ]]
-mkfs.ext4 -q /dev/dm-0
-mount -t ext4 /dev/dm-0 /sysroot
+[[ $(< "/sys/block/${disk##*/}/dm/name") == disposable ]]
+mkfs.ext4 -q "$disk"
+mount -t ext4 "$disk" /sysroot
 mkdir /sysroot/home
 : >/sysroot/history
 umount /sysroot

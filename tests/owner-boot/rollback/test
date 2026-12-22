@@ -6,6 +6,7 @@ set -euo pipefail
 second=
 dracut_mode=no
 direct_mode=no
+authenticated=no
 if [[ ${1:-} == --dracut ]]; then
     dracut_mode=yes
     shift
@@ -13,6 +14,10 @@ fi
 if [[ $dracut_mode == yes && ${1:-} == --trial ]]; then
     direct_mode=yes
     shift
+    if [[ ${1:-} == --authenticated ]]; then
+        authenticated=yes
+        shift
+    fi
 elif [[ ${1:-} == --counted ]]; then
     [[ $# -ge 2 ]] || exit 2
     second=$(realpath -e "$2")
@@ -64,9 +69,19 @@ cpu=(-cpu max -accel tcg)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then cpu=(-cpu host -accel kvm); fi
 dd if=/dev/urandom of=key.img bs=512 count=1 status=none
 dd if=/dev/urandom of=other-key.img bs=512 count=1 status=none
-truncate -s 64M state.img
-cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img state.img
-cryptsetup luksUUID state.img >initrd/etc/state.uuid
+if [[ $authenticated == yes ]]; then
+    # Integrity initialization needs a kernel mapping. Only the QEMU
+    # provisioner may create one, on a private empty virtual drive.
+    truncate -s 256M state.img
+    cat /proc/sys/kernel/random/uuid >initrd/etc/state.uuid
+    "$install_tool" -D "$work/initrd" --kerneldir "$modules" -m dm_integrity authenc
+    depmod -b initrd "$release"
+    touch initrd/etc/guest-integrity system/etc/guest-integrity
+else
+    truncate -s 64M state.img
+    cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img state.img
+    cryptsetup luksUUID state.img >initrd/etc/state.uuid
+fi
 cp -a initrd setup
 install -m755 "$here/provision-init" setup/init
 "$install_tool" -D "$work/setup" -l -a mkdir mkfs.ext4

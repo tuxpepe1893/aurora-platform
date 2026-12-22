@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: MIT
 # A signed UKI and an actual Fedora dracut initramfs with the stock
 # systemd verity generator. All drives are private temporary files.
-: "${work:?}" "${here:?}" "${verity:?}" "${root:?}"
+: "${work:?}" "${here:?}" "${verity:?}" "${root:?}" "${authenticated:?}"
 [[ $work == /tmp/aurora-rollback.* && $PWD == "$work" && $EUID != 0 ]]
 mkdir early
+if [[ $authenticated == yes ]]; then
+    install -D -m644 initrd/etc/guest-integrity early/etc/guest-integrity
+fi
 bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
     --symlink usr/bin /bin --symlink usr/sbin /sbin \
     --symlink usr/lib64 /lib64 --symlink usr/lib /lib \

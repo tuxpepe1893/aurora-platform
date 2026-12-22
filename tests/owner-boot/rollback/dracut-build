@@ -16,6 +16,9 @@ else
     exit 2
 fi
 test -s "$modules/modules.dep.bin"
+if [[ -f /out/etc/guest-integrity ]]; then
+    drivers+=(dm_integrity authenc brd dm_snapshot)
+fi
 cd /tmp
 mkdir -p /etc/dracut.conf.d /var/tmp
 echo 'root:x:0:0:root:/root:/bin/bash' >/etc/passwd
@@ -85,6 +88,12 @@ UNIT
 # The signed root supplies the /var mount. Unlock it just before systemd
 # reads that fstab, then verify the mount before leaving the initramfs.
 install -m755 /test/dracut-state usr/libexec/verify-guest-state
+if [[ -f etc/guest-integrity ]]; then
+    mkdir -p etc/modprobe.d
+    printf '%s\n' 'options brd rd_nr=1 rd_size=32768' >etc/modprobe.d/guest-ram.conf
+    install -m644 /test/check-integrity etc/check-integrity
+    /usr/lib/dracut/dracut-install -D "$PWD" -l -a dd dmesg stty
+fi
 mkdir -p "$units/initrd-parse-etc.service.d" "$units/initrd-switch-root.service.d"
 cat >"$units/initrd-parse-etc.service.d/unlock.conf" <<'CONF'
 [Unit]

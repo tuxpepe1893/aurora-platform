@@ -16,13 +16,19 @@ if [[ -e /etc/state.uuid ]]; then
 else
     grep -qx system /sys/block/dm-0/dm/name
 fi
-grep -qx persistent /sys/block/dm-1/dm/name
-grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
+state=dm-1
+if [[ -f /etc/guest-integrity ]]; then
+    state=dm-2
+    [[ -d /sys/block/dm-2/slaves/dm-1 && -d /sys/block/dm-1/slaves/vdc ]]
+    grep -qx "$slot" /run/authenticated-state
+fi
+grep -qx persistent "/sys/block/$state/dm/name"
+grep -q '^CRYPT-LUKS2-' "/sys/block/$state/dm/uuid"
 if [[ ! -e /etc/state.uuid ]]; then
     mount -t ext4 -o rw,nodev,nosuid,noexec /dev/dm-1 /var
 fi
-# Both /dev/mapper/persistent and /dev/dm-1 describe the same kernel device.
-dev=$(< /sys/block/dm-1/dev)
+# Match the mount to its crypt target, allowing for the extra integrity layer.
+dev=$(< "/sys/block/$state/dev")
 grep -Eq "^[0-9]+ [0-9]+ $dev / /var rw,nosuid,nodev,noexec[, ]" /proc/self/mountinfo
 [[ -f /var/history && ! -L /var/history && -d /home && /home -ef /var/home ]]
 # The extra read-only disk requests a real service failure. Verify the
