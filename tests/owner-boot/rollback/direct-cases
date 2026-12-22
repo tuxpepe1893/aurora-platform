@@ -59,12 +59,15 @@ else
     cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img foreign.img
 fi
 run_guest() {
-    local prompts=$1
-    shift
-    if [[ $desktop == yes || $authenticated == yes ]]; then
-        python3 -ISB "$here/../desktop/trial-console" "$prompts" "$@" <<<"$passphrase"
+    local prompts=$1 fault=$2
+    shift 2
+    local -a limit=(timeout -k 5s "$timeout")
+    if [[ $fault == power-cut ]]; then
+        "${limit[@]}" python3 -ISB "$here/../desktop/trial-console" --power-cut "$@" <<<"$passphrase"
+    elif [[ $desktop == yes || $authenticated == yes ]]; then
+        python3 -ISB "$here/../desktop/trial-console" "$prompts" "${limit[@]}" "$@" <<<"$passphrase"
     else
-        "$@"
+        "${limit[@]}" "$@"
     fi
 }
 direct_boot() {
@@ -73,10 +76,10 @@ direct_boot() {
     local -a extra=()
     local -a protected=(state.img foreign.img)
     case $fault in
-        fail-health)
-            prompts=2
+        fail-health|power-cut)
+            if [[ $fault == fail-health ]]; then prompts=2; else [[ $authenticated == yes ]]; fi
             extra=(-drive 'if=none,id=injection,format=raw,readonly=on,file=extra.img'
-                   -device 'virtio-blk-pci,drive=injection,serial=fail-health') ;;
+                   -device "virtio-blk-pci,drive=injection,serial=$fault") ;;
         damaged) b=B-damaged.gpt ;;
         both) a=A-damaged.gpt b=B-damaged.gpt ;;
         foreign) state=foreign.img ;;
@@ -85,13 +88,13 @@ direct_boot() {
         '') ;;
         *) exit 2 ;;
     esac
-    if [[ $expected != *'PASS systemd'* ]]; then
+    if [[ $expected != *'PASS systemd'* && $fault != power-cut ]]; then
         if [[ $fault != state-damaged && $fault != state-plain ]]; then prompts=0; fi
         protected+=("$state")
         before=$(sha256sum "${protected[@]}")
     fi
     echo "Boot $name"
-    run_guest "$prompts" timeout -k 5s "$timeout" qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+    run_guest "$prompts" "$fault" qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
         "${cpu[@]}" "${machine[@]}" -no-user-config -nodefaults \
         -display none -nic none -serial stdio -monitor none \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
@@ -112,13 +115,17 @@ direct_boot() {
         { tail -c 3200 "$name.log"; exit 1; }
     cat "$name.result"
     diff -u <(printf '%b\n' "$expected") "$name.result" || { tail -c 3200 "$name.log"; exit 1; }
-    grep -aFq 'reboot: Power down' "$name.log"
+    if [[ $fault == power-cut ]]; then
+        if grep -aEq 'reboot:|TRIAL committed|PASS systemd' "$name.log"; then exit 1; fi
+    else
+        grep -aFq 'reboot: Power down' "$name.log"
+    fi
     if grep -aEq 'Kernel panic|terminating on signal' "$name.log"; then exit 1; fi
     if [[ $expected == *'DRACUT refused B integrity'* ]] &&
         grep -aEq 'DRACUT (verified|opening|mounted) B|PASS systemd B|TRIAL committed' "$name.log"; then
         exit 1
     fi
-    if [[ $expected != *'PASS systemd'* ]]; then
+    if [[ $expected != *'PASS systemd'* && $fault != power-cut ]]; then
         [[ $(sha256sum "${protected[@]}") == "$before" ]]
         if grep -aEq 'DRACUT mounted|PASS systemd|TRIAL committed' "$name.log"; then exit 1; fi
         case "$fault" in
@@ -189,6 +196,10 @@ if [[ $authenticated == yes ]]; then
         --sector-size 4096 --uuid "$(< initrd/etc/state.uuid)" state-plain.img
     direct_boot state-profile "TRIAL fallback\n$open_a\nDRACUT refused A state-profile" spent state-plain
     direct_boot state-restored "${fallback}AAABBAAAAA" spent
+    cp early/etc/trial/armed trial.img
+    direct_boot power-cut "TRIAL consumed\n$ready_b\nTRIAL synced B" spent power-cut
+    direct_boot after-cut "${fallback}AAABBAAAAABA" spent
+    echo 'PASS spent trial selected A after a synced B write and abrupt guest exit'
     echo 'PASS authenticated shared state, both refusal paths and clean restoration'
 fi
 echo 'PASS direct signed UKI with verified roots, encrypted state and one-shot rollback'

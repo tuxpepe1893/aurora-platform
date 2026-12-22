@@ -9,42 +9,56 @@ import subprocess
 import sys
 
 
-def run(expected, command, passphrase):
+def run(expected, command, passphrase, *, power_cut=False):
     if expected not in (0, 1, 2) or not re.fullmatch(rb"[a-f0-9]{64}\n", passphrase):
         raise ValueError("invalid guest test parameters")
+    if power_cut and (expected != 1 or command[:1] != ["qemu-system-aarch64"]):
+        raise ValueError("power cut requires a direct QEMU child")
     prompt = b"Enter passphrase for /dev/vdc:"
     log = bytearray()
     answered = 0
     start = 0
+    killed = False
     with subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        start_new_session=True,
+        # In the power-cut case timeout supervises us and QEMU together.
+        start_new_session=not power_cut,
     ) as guest:
         try:
             while data := guest.stdout.read1(8192):
                 log.extend(data)
                 if len(log) > 4 * 1024 * 1024:
                     raise RuntimeError("guest console overflow")
+                if power_cut and not killed and (marker := re.search(rb"\nTRIAL synced B\r?\n", log[start:])):
+                    events = log[start:start + marker.start()].splitlines()
+                    required = [b"DRACUT authenticated B state", b"DRACUT mounted B luks2"]
+                    if answered != 1 or [line for line in events if line in required] != required:
+                        raise RuntimeError("unexpected power-cut marker")
+                    guest.kill()
+                    killed = True
                 end = log.find(prompt, start)
                 if end < 0:
                     continue
                 events = log[start:end].replace(b"\r", b"")
-                if answered >= expected or not re.search(
-                    rb"\nDRACUT verified ([AB])\n\n?DRACUT opening \1 state\n", events
-                ):
+                verified = re.search(rb"\nDRACUT verified ([AB])\n\n?DRACUT opening \1 state\n", events)
+                if answered >= expected or not verified or (power_cut and verified[1] != b"B"):
                     raise RuntimeError("unexpected guest unlock prompt")
                 guest.stdin.write(passphrase)
                 guest.stdin.flush()
                 answered += 1
                 start = end + len(prompt)
-            if guest.wait() or answered != expected:
+            status = guest.wait()
+            if killed != power_cut or status != (-signal.SIGKILL if power_cut else 0) or answered != expected:
                 raise RuntimeError(f"guest failed with {answered}/{expected} prompts")
         finally:
             if guest.poll() is None:
-                os.killpg(guest.pid, signal.SIGKILL)
+                if power_cut:
+                    guest.kill()
+                else:
+                    os.killpg(guest.pid, signal.SIGKILL)
             if passphrase.rstrip() in log:
                 raise RuntimeError("guest echoed the disposable passphrase")
             sys.stdout.buffer.write(log)
@@ -52,4 +66,5 @@ def run(expected, command, passphrase):
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), sys.argv[2:], sys.stdin.buffer.read())
+    cut = sys.argv[1] == "--power-cut"
+    run(1 if cut else int(sys.argv[1]), sys.argv[2:], sys.stdin.buffer.read(), power_cut=cut)

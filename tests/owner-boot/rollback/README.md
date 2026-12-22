@@ -307,11 +307,20 @@ matching UUID and test passphrase on a separate ordinary LUKS volume
 must fail the profile check. All refusals must preserve the bytes of
 the presented volume and the good copy. The runner reattaches the good
 disk explicitly. A must read the original home marker, keep B spent and
-leave the final history `AAABBAAAAA`. The extra cases bring this run
-to 15 scenarios across 16 signed kernel starts, plus provisioning.
+leave the history `AAABBAAAAA`.
 
-The root images contain a minimal systemd target. This test does not run
-GNOME, use Apple hardware key delivery, prove journal recovery after a
-crash or prevent replay of older valid data. The snapshot isolates
+Finally, the runner arms B once more. B verifies the home marker, appends
+its history entry, syncs the shared volume and checks the spent record.
+With the volume still mounted, B signals the console and stops before
+the health commit. The console kills its QEMU child and checks for
+SIGKILL. The next guest must select A from the unchanged spent record,
+authenticate the same data, read the original marker and leave the
+history `AAABBAAAAABA`. This brings the run to 17 scenarios across 18
+signed kernel starts, plus provisioning.
+
+The root images contain a minimal systemd target. The abrupt exit tests
+one point after sync. The host and its caches stay live. It does not test
+physical power loss, interrupted writes, GNOME, Apple hardware key
+delivery or replay protection for older valid data. The snapshot isolates
 preflight writes and assumes the hypervisor holds the underlying image
 stable between the scan and the writable open.

@@ -51,6 +51,17 @@ else
     grep -qx first-boot /home/marker
 fi
 sync
+if [[ $slot == B && -f /etc/guest-integrity && -f /run/trial/device ]]; then
+    for node in /sys/block/vd*; do
+        [[ -r $node/serial && $(<"$node/serial") == power-cut ]] || continue
+        [[ $(<"$node/ro") == 1 && $(<"$node/size") == 8 ]]
+        cmp -s /run/trial/spent "/dev/$(< /run/trial/device)"
+        # Leave the synced volume mounted. Never race the console to commit.
+        printf '\nTRIAL synced B\n'
+        kill -STOP "$$"
+        exit 1
+    done
+fi
 umount /var
 if [[ $slot == B && -f /run/trial/device ]]; then
     /usr/libexec/trial-commit
