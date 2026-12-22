@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Run only from the verified, read-only test root on the QEMU ARM virt board.
+set -euo pipefail
+[[ $PPID == 1 && $EUID == 0 && $(</etc/guest-role) == update ]]
+grep -qw aurora_efi_guest=1 /proc/cmdline
+grep -azqx 'linux,dummy-virt' /proc/device-tree/compatible
+grep -Eq ' / ext4 ro[, ]' /proc/mounts
+grep -qx 'aurora-guest-root' /sys/block/dm-0/dm/name
+grep -q ' /sys/firmware/efi/efivars efivarfs ' /proc/mounts
+cmp /etc/fixture.pk /sys/firmware/efi/efivars/PK-8be4df61-93ca-11d2-aa0d-00e098032b8c
+dbx=/sys/firmware/efi/efivars/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f
+# efivarfs can mark even the guest dbx inode immutable. Restore that
+# flag before reporting success. Firmware still authenticates the append.
+immutable() {
+    local flags
+    flags=$(lsattr "$dbx") || exit 1
+    [[ ${flags%% *} == *i* ]]
+}
+if immutable; then
+    trap 'chattr +i "$dbx" && immutable || exit 1' EXIT
+    chattr -i "$dbx"
+fi
+/usr/bin/efi-updatevar -a -f /etc/retired.auth dbx
+echo 'PASS guest applied signed dbx append'

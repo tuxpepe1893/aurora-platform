@@ -49,8 +49,11 @@ def roundtrip(runner, work, release, kernel, guest, verity, modules_root):
     return work / 'roundtrip/root'
 
 
-def boot(root, release, firmware_tools, accelerator):
-    command = ['bash', Path(__file__).with_name('test-efi-guest.sh'), '--' + accelerator, root, release]
+def boot(root, release, firmware_tools, accelerator, *, retirement=None):
+    command = ['bash', Path(__file__).with_name('test-efi-guest.sh'), '--' + accelerator]
+    if retirement:
+        command.extend(['--retirement', *retirement])
+    command.extend([root, release])
     if firmware_tools:
         command.append(firmware_tools.resolve())
     subprocess.run(command, check=True)
