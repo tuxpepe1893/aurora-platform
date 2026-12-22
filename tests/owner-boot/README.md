@@ -65,6 +65,22 @@ and module tree. The standalone test selects the kernel under
 The standalone test starts at EDK II and skips the package, Stage 2
 and trial checks.
 
+### Retiring a specific signed image in a disposable guest
+
+Add `--retirement --efitools-dir /usr/bin` with Fedora's efitools installed,
+or point the directory at its extracted binaries. Run as an unprivileged
+user. Eight starts share a private EDK II variable store. The test boots the
+original, replacement and recovery systems before a dedicated guest applies
+a KEK-signed dbx update for the original PE image. The guest checks its
+board, verified root and temporary platform key before the write. The host
+checks the resulting trust databases and rejects unexpected changes.
+
+The same original signed image must then fail to start. The replacement
+must still boot, reject an incomplete system and leave recovery usable.
+This exercises revocation of one known image under test keys. It does
+not establish a hardware rollback counter or qualify production firmware.
+The host firmware and its keys are outside the test.
+
 ## ARM64 continuous integration
 
 The [owner-boot workflow](../../.github/workflows/owner-boot.yml) runs

@@ -1,0 +1,53 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced by dracut-state on the small signed test image only.
+: "${slot:?}"
+require_profile() {
+    local ro=$1 status
+    if [[ $ro == 1 ]]; then
+        [[ -d /sys/block/dm-3/slaves/dm-2 && -d /sys/block/dm-2/slaves/dm-1 ]]
+        [[ $(< /sys/block/dm-3/dm/name) == persistent && $(< /sys/block/dm-3/ro) == 1 ]]
+    else
+        [[ -d /sys/block/dm-2/slaves/dm-1 && -d /sys/block/dm-1/slaves/vdc ]]
+        [[ $(< /sys/block/dm-2/dm/name) == persistent && $(< /sys/block/dm-2/ro) == 0 ]]
+    fi
+    dmsetup status --target integrity | grep -q ' integrity '
+    dmsetup status persistent | grep -q ' crypt '
+    status=$(cryptsetup status persistent)
+    grep -Eq '^[[:space:]]*integrity:[[:space:]]+hmac\(sha256\)$' <<<"$status"
+    grep -Eq '^[[:space:]]*cipher:[[:space:]]+aes-xts-plain64$' <<<"$status"
+    grep -Eq '^[[:space:]]*sector size:[[:space:]]+4096 ' <<<"$status"
+}
+
+verify_state() {
+    [[ $(< /sys/block/vdc/size) == 524288 && $(< /sys/block/ram0/size) == 65536 ]]
+    # A read-only crypt target can still change the lower integrity journal.
+    # Redirect every preflight write to scratch RAM. Never merge the snapshot.
+    dmsetup create state-scan --table '0 524288 snapshot /dev/vdc /dev/ram0 N 8'
+    [[ $(< /sys/block/dm-1/dm/name) == state-scan ]]
+    [[ -d /sys/block/dm-1/slaves/vdc && -d /sys/block/dm-1/slaves/ram0 ]]
+    printf %s "${answer:?}" | cryptsetup open --readonly --type luks2 --tries 1 --key-file - /dev/mapper/state-scan persistent
+    local reason=
+    if [[ ! -d /sys/block/dm-3/slaves/dm-2 ]]; then
+        # Recognize the specific same-UUID plain LUKS2 negative control.
+        [[ $(< /sys/block/dm-2/dm/name) == persistent && -d /sys/block/dm-2/slaves/dm-1 ]]
+        reason=state-profile
+    else
+        require_profile 1
+        if ! dd if=/dev/dm-3 of=/dev/null bs=1M status=none 2>/run/check-state; then
+            grep -q 'Input/output error' /run/check-state
+            dmesg | grep 'INTEGRITY AEAD ERROR'
+            reason=state-integrity
+        fi
+    fi
+    cryptsetup close persistent
+    dmsetup status state-scan | grep -Eq '^0 524288 snapshot [0-9]+/[0-9]+ '
+    dmsetup remove --retry state-scan
+    [[ ! -d /sys/block/dm-1 && ! -d /sys/block/dm-2 && ! -d /sys/block/dm-3 ]]
+    if [[ -n $reason ]]; then
+        printf '\nDRACUT refused %s %s\n' "$slot" "$reason"
+        exit 1
+    fi
+    printf '%s\n' "$slot" >/run/authenticated-state
+    printf '\nDRACUT authenticated %s state\n' "$slot"
+}

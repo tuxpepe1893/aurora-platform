@@ -18,11 +18,18 @@ if [[ -f /etc/guest-desktop ]]; then
     uuid_file=/etc/state.uuid
     options=rw,nosuid,nodev
 fi
+state=dm-1
+if [[ -f /etc/guest-integrity ]]; then
+    [[ -f /etc/direct-init && -f /etc/guest-console && -f /sysroot/etc/guest-integrity && ! -f /etc/guest-desktop ]]
+    state=dm-2
+    # shellcheck source=check-integrity
+    source /etc/check-integrity
+fi
 case "$1" in
     unlock)
         [[ $(< /sys/block/vdc/serial) == persistent && $(< /sys/block/vdc/ro) == 0 ]]
         [[ $(< /sys/block/vdd/ro) == 1 ]]
-        if [[ -f /etc/guest-desktop && -f /etc/direct-init ]]; then
+        if [[ -f /etc/guest-console ]]; then
             [[ $(< /sys/block/vdd/serial) == root-B ]]
         else
             [[ $(< /sys/block/vdd/serial) == test-key && $(< /sys/block/vdd/size) == 1 ]]
@@ -38,7 +45,7 @@ case "$1" in
             epoch=$(< /etc/guest-epoch)
             if (( $(date +%s) < epoch )); then date -u -s "@$epoch"; fi
         fi
-        if [[ -f /etc/guest-desktop && -f /etc/direct-init ]]; then
+        if [[ -f /etc/guest-console ]]; then
             # Configure the console before announcing readiness. Changing
             # tty attributes after the prompt can echo or flush fast input.
             exec 3</dev/console
@@ -50,16 +57,18 @@ case "$1" in
             exec 3<&-
             echo
             [[ -n $answer ]]
+            if [[ $state == dm-2 ]]; then verify_state; fi
             printf %s "$answer" | cryptsetup open --type luks2 --tries 1 --key-file - /dev/vdc persistent
             unset answer
+            if [[ $state == dm-2 ]]; then require_profile 0; fi
         else
             cryptsetup open --type luks2 --key-file /dev/vdd /dev/vdc persistent
         fi
         ;;
     mounted)
-        grep -qx persistent /sys/block/dm-1/dm/name
-        grep -q '^CRYPT-LUKS2-' /sys/block/dm-1/dm/uuid
-        dev=$(< /sys/block/dm-1/dev)
+        grep -qx persistent "/sys/block/$state/dm/name"
+        grep -q '^CRYPT-LUKS2-' "/sys/block/$state/dm/uuid"
+        dev=$(< "/sys/block/$state/dev")
         grep -Eq "^[0-9]+ [0-9]+ $dev / /sysroot/var ${options}[, ]" /proc/self/mountinfo
         if [[ -f /etc/guest-desktop ]]; then
             # Ask dracut-shutdown to restore the archive from the verified root.

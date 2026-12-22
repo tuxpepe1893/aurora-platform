@@ -1,0 +1,139 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced by test-efi-guest.sh. All trust material is from secboot-roundtrip.
+set -euo pipefail
+: "${keys:?}" "${root:?}" "${release:?}" "${owner:?}" "${provision:?}" "${veritysetup:?}" "${efitools:?}"
+: "${firmware_path?}" "${boot_timeout:?}" "${refusal_timeout:?}"
+[[ $EUID != 0 && $PWD == /tmp/aurora-offline-* && $PWD == "$TMPDIR" ]]
+[[ -f system.hash && $root == "$PWD/roundtrip/root" && ! -L $root ]]
+[[ $keys == "$root/var/lib/aurora/secboot/keys" && ! -L $keys ]]
+here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+old=$root/boot/efi/EFI/BOOT/BOOTAA64.EFI
+sigdb=virt-fw-sigdb
+if [[ $provision == /* ]]; then sigdb=$(dirname "$provision")/virt-fw-sigdb; fi
+sbverify --cert "$keys/db.crt" "$old"
+# UEFI matches the PE/COFF Authenticode hash, not the raw file hash.
+hash=$(PYTHONPATH="$firmware_path" python3 -P - "$old" <<'PY'
+import sys
+import pefile
+from virt.peutils.pesign import pe_authenticode_hash
+with pefile.PE(sys.argv[1], fast_load=True) as image:
+    print(pe_authenticode_hash(image).hex())
+PY
+)
+[[ $hash =~ ^[0-9a-f]{64}$ ]]
+PYTHONPATH="$firmware_path" "$sigdb" --add-hash "$owner" "$hash" -o retired.esl
+"$efitools/sign-efi-sig-list" -a -t "$(date -u '+%Y-%m-%d %H:%M:%S')" \
+    -k "$keys/KEK.key" -c "$keys/KEK.crt" dbx retired.esl retired.auth
+
+# Compare the four trust variables across starts. QEMU may also update boot
+# entries and unrelated firmware bookkeeping in the same file.
+check_store() {
+    python3 -I - "$1" <<'PY'
+import json
+from pathlib import Path
+import struct
+import sys
+from uuid import UUID
+
+def entries(data):
+    # Firmware may regroup SHA-256 records into a single EFI_SIGNATURE_LIST.
+    # Preserve every owner GUID and digest, including their multiplicity.
+    kind = UUID('c1c41626-504c-4092-aca9-41f936934328').bytes_le
+    result = []
+    while data:
+        guid, size, header, width = struct.unpack_from('<16sIII', data)
+        if (guid != kind or header or width != 48 or not 76 <= size <= len(data)
+                or (size - 28) % width):
+            sys.exit('unexpected dbx signature list')
+        result.extend(data[start:start + width] for start in range(28, size, width))
+        data = data[size:]
+    return sorted(result)
+
+def trust(path):
+    variables = json.loads(Path(path).read_bytes())['variables']
+    selected = [v for v in variables if v['name'] in {'PK', 'KEK', 'db', 'dbx'}]
+    result = {v['name']: (v['guid'], v['attr'], bytes.fromhex(v['data'])) for v in selected}
+    if len(selected) != 4 or len(result) != 4 or any(v[1] != 39 or not v[2] for v in result.values()):
+        sys.exit('missing, duplicate or malformed trust variable')
+    return result
+
+expected = trust('initial.json')
+if sys.argv[1] == 'after':
+    guid, attr, prior = expected['dbx']
+    addition = Path('retired.esl').read_bytes()
+    if len(addition) != 76 or addition in prior:
+        sys.exit('expected one new SHA256 revocation')
+    expected['dbx'] = (guid, attr, prior + addition)
+elif sys.argv[1] == 'prepare':
+    # Match the generated fixture PK, including the four efivarfs attribute bytes.
+    _, attr, pk = expected['PK']
+    Path('fixture.pk').write_bytes(attr.to_bytes(4, 'little') + pk)
+elif sys.argv[1] != 'before':
+    sys.exit('unknown policy phase')
+observed = trust('persistent.json')
+for record in (observed, expected):
+    guid, attr, data = record['dbx']
+    record['dbx'] = guid, attr, entries(data)
+for name in expected:
+    if observed[name] != expected[name]:
+        sys.exit(f'unexpected {name} after {sys.argv[1]}')
+PY
+}
+cp initial.json persistent.json
+check_store prepare
+
+build_system() {
+    local role=$1
+    local -a options=(--no-superblock --hash=sha256 --salt=- --data-block-size=4096
+                      --hash-block-size=4096 --root-hash-file="$role.hash")
+    cp -a system "$role"
+    printf '%s\n' "$role" >"$role/etc/guest-role"
+    if [[ $role == update ]]; then
+        # Only the authenticated append payload is present on the guest disk.
+        # No signing keys are ever shared with the guest.
+        # efi-updatevar uses /bin/sh and mount -l to locate efivarfs.
+        /usr/lib/dracut/dracut-install -D "$PWD/$role" -l -a cmp sh mount lsattr chattr
+        /usr/lib/dracut/dracut-install -D "$PWD/$role" -l "$efitools/efi-updatevar" /usr/bin/efi-updatevar
+        install -m644 fixture.pk retired.auth "$role/etc/"
+        install -m755 "$here/retire-in-guest" "$role/usr/sbin/retire-in-guest"
+    fi
+    mkfs.ext4 -q -b 4096 -d "$role" -O ^has_journal -E lazy_itable_init=0 -F "$role.img" 12288
+    "$veritysetup" format "${options[@]}" "$role.img" "$role.verity"
+    "$veritysetup" verify "${options[@]}" "$role.img" "$role.verity"
+    local digest
+    digest=$(<"$role.hash")
+    [[ $digest =~ ^[0-9a-f]{64}$ && $digest != "$(<system.hash)" ]]
+    printf '%s roothash=%s\n' 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 ro aurora_verity_guest=1' \
+        "$digest" >"$root/etc/kernel/cmdline"
+    "$here/../../secboot/aurora-secboot" --root "$root" uki build "$release" --output "/$role.efi"
+    sbverify --cert "$keys/db.crt" "$root/$role.efi"
+}
+
+for role in replacement recovery update; do build_system "$role"; done
+[[ $(cat system.hash replacement.hash recovery.hash update.hash | grep -oE '[a-f0-9]{64}' | sort -u | wc -l) == 4 ]]
+
+start_system() {
+    local role=$1 label=$2 phase=$3
+    boot_guest "$root/$role.efi" "$label" "$boot_timeout" owner "$role"
+    grep -Fq "PASS verified system $role" "$label.log"
+    check_store "$phase"
+    echo "PASS $label reached verified $role with expected firmware state"
+}
+
+boot_guest "$old" baseline "$boot_timeout" owner
+check_store before
+echo 'PASS original signed release before retirement'
+start_system replacement candidate before
+start_system recovery tested-rescue before
+start_system update append after
+grep -Fq 'PASS guest applied signed dbx append' append.log
+boot_guest "$old" replay "$refusal_timeout" retired
+check_store after
+echo 'PASS firmware refused the previously booted signed UKI'
+start_system replacement current after
+boot_guest "$root/replacement.efi" damaged "$boot_timeout" interrupted replacement
+check_store after
+echo 'PASS replacement refused the incomplete filesystem'
+start_system recovery restored after
+echo 'PASS persistent guest retirement preserved the signing authority and verified recovery'

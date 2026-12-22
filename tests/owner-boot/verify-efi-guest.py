@@ -26,6 +26,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     efi_guest.add_options(parser)
     parser.add_argument('--veritysetup', type=Path, default=Path('/usr/bin/veritysetup'))
+    parser.add_argument('--retirement', action='store_true',
+                        help='exercise signed UKI retirement in a persistent virtual firmware store')
+    parser.add_argument('--efitools-dir', type=Path, default=Path('/usr/bin'),
+                        help='directory with sign-efi-sig-list and the guest efi-updatevar')
     parser.add_argument('--modules-root', type=Path, help='directory with extracted kernel and modules')
     parser.add_argument('--release', help='kernel release under the extracted modules directory')
     args = parser.parse_args()
@@ -51,7 +55,8 @@ def main():
         os.environ.clear()
         os.environ.update(PATH='/usr/bin:/bin', HOME=directory, TMPDIR=directory, LANG='C.UTF-8')
         root = prepare(work, release, kernel, args.veritysetup.resolve(), modules_root)
-        efi_guest.boot(root, release, args.firmware_tools, args.accelerator or 'tcg')
+        retirement = (args.veritysetup.resolve(), args.efitools_dir.resolve()) if args.retirement else None
+        efi_guest.boot(root, release, args.firmware_tools, args.accelerator or 'tcg', retirement=retirement)
 
 
 if __name__ == '__main__':

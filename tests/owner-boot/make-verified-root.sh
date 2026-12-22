@@ -34,6 +34,14 @@ grep -qw aurora_efi_guest=1 /proc/cmdline
 grep -Eq ' / ext4 ro[, ]' /proc/mounts
 grep -qx 'aurora-guest-root' /sys/block/dm-0/dm/name
 echo "PASS verity root $(uname -r) read-only ext4 reached PID 1"
+if [[ -f /etc/guest-role ]]; then
+    if [[ $(</etc/guest-role) == update ]] && ! /usr/sbin/retire-in-guest; then
+        echo 'FAIL firmware update in guest'
+        systemctl --force --force poweroff
+        exit 1
+    fi
+    echo "PASS verified system $(</etc/guest-role)"
+fi
 systemctl --force --force poweroff
 INIT
 chmod 755 system/usr/sbin/init
