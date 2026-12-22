@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -240,6 +241,62 @@ class SpinnerPixelTests(unittest.TestCase):
         self.assertEqual(source.count("spinner=b"), 2)
 
 
+class TopbarTests(unittest.TestCase):
+    """GNOME rows: aurora-topbar on in every first-boot shell and for new users."""
+
+    REPORT = HardwareReportTests.REPORT
+    ON = {
+        "installed": True, "shells": ["gdm:gdm-greeter:1"], "first_screen_mode": "gdm",
+        "first_screen_enabled_extensions": "['aurora-topbar@aurorasilicon.org']",
+        "first_screen_disable_user_extensions": "false",
+        "new_user_enabled_extensions": "['aurora-topbar@aurorasilicon.org']",
+        "new_user_disable_user_extensions": "false",
+    }
+
+    def _boot(self, topbar, required: bool = True):
+        report = dict(self.REPORT)
+        if topbar is not None:
+            report["topbar"] = topbar
+        return evaluate_boot_report(report, expect_root_uuid="r", expect_boot_uuid="b", expect_esp_serial="E",
+                                    boot_num=1, budget_seconds=100, require_topbar=required)
+
+    def test_on_everywhere_passes(self) -> None:
+        self.assertTrue(self._boot(dict(self.ON)).passed)
+        self.assertTrue(self._boot(dict(self.ON, shells=["gdm:gdm:1", "user:user:1"])).passed)
+
+    def test_each_missing_piece_fails_the_row(self) -> None:
+        cases = {
+            "installed": False,
+            "shells": ["gdm:gdm-greeter:2"],
+            "first_screen_enabled_extensions": "@as []",
+            "first_screen_disable_user_extensions": "true",
+            "new_user_enabled_extensions": "['other@example.org']",
+            "new_user_disable_user_extensions": "",
+        }
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                res = self._boot(dict(self.ON, **{key: value}))
+                self.assertFalse(res.passed)
+                self.assertEqual(len(res.failures), 1, res.failures)
+
+    def test_initial_setup_shell_without_the_extension_fails(self) -> None:
+        # DISPLAY-GEOMETRY 12-22: metadata without "initial-setup" never loads there.
+        res = self._boot(dict(self.ON, shells=["initial-setup:gnome-initial-setup:none"],
+                              first_screen_mode="initial-setup"))
+        self.assertEqual(len(res.failures), 1, res.failures)
+        self.assertIn("GNOME Initial Setup", res.failures[0])
+
+    def test_no_shell_or_no_record_fails_only_when_required(self) -> None:
+        self.assertIn("no gnome-shell", self._boot(dict(self.ON, shells=[])).failures[0])
+        self.assertFalse(self._boot(None).passed)
+        self.assertTrue(self._boot(None, required=False).passed)
+
+    def test_collector_checks_every_shell_and_a_new_user(self) -> None:
+        for needle in ("org.gnome.Shell.Extensions.GetExtensionInfo", "--mode=", "GNOME_SHELL_SESSION_MODE",
+                       "enabled-extensions", "disable-user-extensions", '"topbar": {'):
+            self.assertIn(needle, COLLECTOR_SH)
+
+
 class DefaultBootEntryTests(unittest.TestCase):
     def test_follows_grub_not_the_alphabet(self) -> None:
         from qa.firstboot.payload import default_bls_entry
@@ -248,6 +305,121 @@ class DefaultBootEntryTests(unittest.TestCase):
         self.assertEqual(default_bls_entry(names), "id-7.3.0-10.conf")
         self.assertEqual(default_bls_entry(names, "# GRUB Environment Block\nsaved_entry=id-7.3.0-9\n"), names[1])
         self.assertEqual(default_bls_entry(names, "saved_entry=gone\n"), names[0])
+
+
+class HostGrubTests(unittest.TestCase):
+    """The one-shot entry on Fedora (BLS) and on Debian and Ubuntu (custom.cfg) hosts."""
+
+    TOOLS = ("bash", "sh", "cat", "sed", "head", "grep", "rm")
+    GRUB_CFG = (
+        'if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\n'
+        '   save_env next_entry\nelse\n   set default="0"\nfi\n'
+        "if [ -f  ${config_directory}/custom.cfg ]; then\n  source ${config_directory}/custom.cfg\nfi\n"
+    )
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.bin = self.root / "bin"
+        self.boot = self.root / "boot"
+        self.bin.mkdir()
+        (self.boot / "grub").mkdir(parents=True)
+        (self.boot / "loader/entries").mkdir(parents=True)
+        (self.boot / "grub/grub.cfg").write_text(self.GRUB_CFG)
+        self.custom = self.boot / "grub/custom.cfg"
+        for tool in self.TOOLS:
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.fake("findmnt", 'case "$*" in *FSTYPE*) echo "${FAKE_FS:-ext4}";; *) echo BOOT-UUID;; esac')
+        self.fake("grub-mkrelpath", "echo /")
+        self.fake("grub-script-check", "exit ${FAKE_CHECK:-0}")
+
+    def fake(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def host(self, family, env_block=""):
+        self.fake("grub2-editenv" if family == "fedora" else "grub-editenv", f"printf '{env_block}'")
+
+    def sh(self, script, **env):
+        return subprocess.run(
+            ["bash", "-c", script], text=True, capture_output=True,
+            env={"PATH": str(self.bin), "QA_BOOT": str(self.boot), **env},
+        )
+
+    def entry(self, **env):
+        from qa.firstboot.hw_runner import _entry_script
+
+        return self.sh(_entry_script("arch-kde-1", 1, "root=UUID=abc rw systemd.mask=a.service"), **env)
+
+    def test_fedora_host_gets_a_bls_entry(self):
+        self.host("fedora")
+        self.assertEqual(self.entry().returncode, 0)
+        text = (self.boot / "loader/entries/zzz-firstboot-qa-arch-kde-1-b1.conf").read_text()
+        self.assertIn("linux /firstboot-qa-arch-kde-1/vmlinuz\n", text)
+        self.assertIn("options root=UUID=abc rw systemd.mask=a.service\n", text)
+        self.assertFalse(self.custom.exists())
+
+    def test_ubuntu_host_gets_a_custom_cfg_entry(self):
+        self.host("ubuntu")
+        proc = self.entry()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = self.custom.read_text()
+        self.assertIn("--id 'zzz-firstboot-qa-arch-kde-1-b1'", text)
+        self.assertIn("--set=root BOOT-UUID\n", text)
+        self.assertIn("linux /firstboot-qa-arch-kde-1/vmlinuz 'root=UUID=abc' 'rw' 'systemd.mask=a.service'\n", text)
+        self.assertEqual(list((self.boot / "loader/entries").iterdir()), [])
+
+    def test_ubuntu_owner_custom_cfg_is_never_touched(self):
+        from qa.firstboot.hw_runner import GRUB_HOST, GRUB_HOST_CHECK
+
+        self.host("ubuntu")
+        self.custom.write_text("# mine\n")
+        self.assertIn("exists", self.sh(GRUB_HOST + GRUB_HOST_CHECK).stdout)
+        self.assertEqual(self.entry().returncode, 13)
+        self.assertEqual(self.sh(GRUB_HOST + 'qa_remove_entries ""').returncode, 0)
+        self.assertEqual(self.custom.read_text(), "# mine\n")
+
+    def test_ubuntu_cleanup_removes_only_this_run(self):
+        from qa.firstboot.hw_runner import GRUB_HOST
+
+        self.host("ubuntu")
+        self.entry()
+        self.sh(GRUB_HOST + "qa_remove_entries other-2")
+        self.assertTrue(self.custom.exists())
+        self.sh(GRUB_HOST + "qa_remove_entries arch-kde-1")
+        self.assertFalse(self.custom.exists())
+
+    def test_ubuntu_entry_grub_cannot_read_is_removed(self):
+        self.host("ubuntu")
+        self.assertEqual(self.entry(FAKE_CHECK="1").returncode, 13)
+        self.assertFalse(self.custom.exists())
+
+    def test_ubuntu_host_must_clear_the_one_shot(self):
+        from qa.firstboot.hw_runner import GRUB_HOST, GRUB_HOST_CHECK
+
+        self.host("ubuntu")
+        self.assertEqual(self.sh("set -euo pipefail\n" + GRUB_HOST + GRUB_HOST_CHECK).returncode, 0)
+        self.assertEqual(self.sh(GRUB_HOST + GRUB_HOST_CHECK, FAKE_FS="btrfs").returncode, 7)
+        (self.boot / "grub/grub.cfg").write_text('set default="0"\n')
+        self.assertEqual(self.sh(GRUB_HOST + GRUB_HOST_CHECK).returncode, 7)
+
+    def test_saved_default_falls_back_to_grub_cfg_only_on_ubuntu(self):
+        from qa.firstboot.hw_runner import GRUB_HOST
+
+        self.host("ubuntu", "recordfail=1\\n")
+        self.assertEqual(self.sh(GRUB_HOST + "qa_saved").stdout, "grub.cfg default 0\n")
+        self.host("ubuntu", "saved_entry=x\\nnext_entry=\\n")
+        self.assertEqual(self.sh(GRUB_HOST + "qa_saved; qa_env next_entry").stdout, "x\n\n")
+        self.host("fedora")
+        self.assertEqual(self.sh(GRUB_HOST + "qa_saved").stdout, "\n")
+
+    def test_unquotable_command_line_is_refused(self):
+        from qa.firstboot.hw_runner import _entry_script
+
+        with self.assertRaises(ValueError):
+            _entry_script("x", 1, "root='abc'")
 
 
 class VmCmdlineTests(unittest.TestCase):
@@ -947,3 +1119,49 @@ class WorkflowProfilesTests(unittest.TestCase):
         block = text.split("workflow_dispatch:", 1)[1].split("options:", 1)[1].split("default:", 1)[0]
         options = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
         self.assertEqual(sorted(options), sorted(KNOWN_PROFILES))
+
+
+class HardwareSshResilienceTests(unittest.TestCase):
+    def test_sudo_ssh_prepends_sbin_to_path(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _ssh
+
+        seen: list[str] = []
+
+        def fake_run(cmd, *, input, text, stdout, stderr, check, timeout):
+            seen.append(input)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("qa.firstboot.hw_runner.subprocess.run", side_effect=fake_run):
+            _ssh("lab-host", "grub-reboot entry", sudo=True)
+            _ssh("lab-host", "uname -r", sudo=False)
+
+        self.assertTrue(seen[0].startswith('export PATH="/usr/sbin:/sbin:$PATH"\n'))
+        self.assertIn("grub-reboot entry", seen[0])
+        self.assertEqual(seen[1], "uname -r")
+
+    def test_wait_return_survives_ssh_timeout(self) -> None:
+        from unittest import mock
+
+        from qa.firstboot.hw_runner import _wait_return_to_production
+
+        calls = 0
+
+        def fake_ssh(host, remote_cmd, *, timeout=60, check=True, sudo=True):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired(["ssh", host], timeout)
+            out = "boot_id=new-id\nuname=7.4.0-aurora\nsaved=0\nnext=\nselinux=none\nfailed=0\n"
+            return subprocess.CompletedProcess(["ssh", host], 0, out, "")
+
+        with (
+            mock.patch("qa.firstboot.hw_runner._ssh", side_effect=fake_ssh),
+            mock.patch("qa.firstboot.hw_runner.time.sleep"),
+        ):
+            state = _wait_return_to_production("lab-host", "old-id", "7.4.0-aurora", timeout_sec=60)
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(state["boot_id"], "new-id")
+        self.assertEqual(state["uname"], "7.4.0-aurora")
