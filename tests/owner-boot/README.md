@@ -40,3 +40,10 @@ A successful run exercises three boots.
 The test covers the EFI handoff and a disposable filesystem. Apple firmware,
 Aura, U-Boot, the installed root, data migration and recovery are outside
 its scope.
+
+## Separate writable data
+
+The [authenticated state test](state/README.md) boots a separate ARM64 guest
+to exercise LUKS2 data integrity, refusal before mount and recovery from a
+clean copy. It uses disposable virtual disks and a guest-only key. The EFI
+test above does not need the additional storage dependencies.

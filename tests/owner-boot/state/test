@@ -1,0 +1,66 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Test authenticated state alone. Only the isolated VM runs cryptsetup.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C
+[[ $EUID != 0 && $# == 0 ]]
+here=$(dirname "$(realpath "$0")")
+release=$(uname -r)
+modules=/usr/lib/modules/$release
+work=$(mktemp -d /tmp/aurora-state.XXXXXXXX)
+cleanup() {
+    cd /
+    [[ $work == /tmp/aurora-state.???????? && -O $work && ! -L $work ]]
+    find "$work" -xdev -depth -delete
+}
+trap cleanup EXIT
+cd "$work"
+mkdir -p root/{dev,proc,sys,run,tmp,etc,state,usr/{bin,lib,lib64}}
+ln -s bin root/usr/sbin
+for path in bin sbin lib lib64; do ln -s "usr/$path" "root/$path"; done
+ln -s /proc/self/mounts root/etc/mtab
+install -m755 "$here/init" root/init
+tool=/usr/lib/dracut/dracut-install
+"$tool" -D "$work/root" -l -a bash mount umount grep systemctl modprobe \
+    cryptsetup mkfs.ext4 dmsetup dd sync dmesg
+"$tool" -D "$work/root" --kerneldir "$modules" -m virtio_pci dm_crypt dm_integrity authenc
+cp "$modules"/modules.{order,builtin,builtin.modinfo} "root/usr/lib/modules/$release/"
+depmod -b root "$release"
+(cd root && find . -print0 | cpio --quiet --null -o -H newc --owner=0:0) >initrd.img
+dd if=/dev/urandom of=test.key bs=512 count=1 status=none
+truncate -s 256M state.img
+cpu=(-cpu max -accel tcg)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then cpu=(-cpu host -accel kvm); fi
+boot() {
+    local stage=$1 disk=$2 readonly=$3 log=$1.log
+    timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        "${cpu[@]}" -smp 2 -m 768 -no-user-config -nodefaults -no-reboot \
+        -display none -nic none -serial stdio -monitor none \
+        -kernel "$modules/vmlinuz" -initrd initrd.img \
+        -append "console=ttyAMA0 aurora_disposable_state=$stage panic=1" \
+        -drive "if=none,format=raw,id=state,file=$disk,readonly=$readonly" \
+        -device virtio-blk-pci,drive=state,serial=disposable-state \
+        -drive if=none,format=raw,id=testkey,file=test.key,readonly=on \
+        -device virtio-blk-pci,drive=testkey,serial=test-key >"$log" 2>&1 ||
+        { tail -c 2200 "$log"; exit 1; }
+    grep -aF "PASS authenticated state $stage" "$log" || { tail -c 2200 "$log"; exit 1; }
+    grep -aFq 'reboot: Power down' "$log"
+    if grep -aEq 'Kernel panic|terminating on signal' "$log"; then exit 1; fi
+    if [[ $stage == damaged ]]; then
+        grep -aFq 'INTEGRITY AEAD ERROR' "$log"
+        if grep -aFq 'STATE mounted' "$log"; then exit 1; fi
+    else
+        grep -aFq 'STATE mounted' "$log"
+        if grep -aFq 'INTEGRITY AEAD ERROR' "$log"; then exit 1; fi
+    fi
+}
+boot initialize state.img off
+boot update state.img off
+cp --reflink=auto state.img damaged.img
+dd if=/dev/urandom of=damaged.img bs=4096 count=1 seek=32768 conv=notrunc status=none
+before=$(sha256sum state.img damaged.img)
+boot damaged damaged.img on
+boot restore state.img on
+[[ $(sha256sum state.img damaged.img) == "$before" ]]
+echo 'PASS authenticated writable state, refusal and clean copy recovery'
