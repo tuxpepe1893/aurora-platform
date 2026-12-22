@@ -165,6 +165,24 @@ class TempCase(unittest.TestCase):
         return Fixture(self.tmp, **kw)
 
 
+class OwnerToolTests(TempCase):
+    def test_signer_coexists_with_distribution(self):
+        system = sb.System(self.tmp)
+        args = type('Args', (), {'aura_dir': self.tmp})()
+        tools = Path(self.tmp) / 'tools'
+        tools.mkdir()
+        stock = tools / 'secboot_sign.py'
+        stock.touch()
+        owner = tools / 'owner_secboot_sign.py'
+        self.assertEqual(sb.aura_tool(system, args, stock.name), str(stock))
+        owner.touch()
+        self.assertEqual(sb.aura_tool(system, args, stock.name), str(owner))
+        owner.unlink()
+        owner.symlink_to(stock)
+        with self.assertRaises(sb.Refusal):
+            sb.aura_tool(system, args, stock.name)
+
+
 class CmdlineTests(TempCase):
     def test_contract_example(self):
         fx = self.fixture()

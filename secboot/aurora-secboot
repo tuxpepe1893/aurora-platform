@@ -1331,6 +1331,13 @@ def aura_dir(sysobj, args):
 
 def aura_tool(sysobj, args, name):
     tools = os.path.join(aura_dir(sysobj, args), 'tools')
+    # The optional owner RPM leaves the distribution's Aura signer untouched.
+    if name == 'secboot_sign.py':
+        owner = os.path.join(tools, 'owner_secboot_sign.py')
+        if os.path.lexists(owner):
+            if os.path.islink(owner) or not os.path.isfile(owner):
+                raise Refusal('expected a regular owner signing tool')
+            return owner
     p = os.path.join(tools, name)
     if not os.path.exists(p) and os.path.exists(os.path.join(tools, 'recovery', name)):
         p = os.path.join(tools, 'recovery', name)  # an aura checkout

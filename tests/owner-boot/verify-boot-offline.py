@@ -41,7 +41,13 @@ def fields(directory, **values):
 
 TEMPLATE = 'usr/lib/aurora-boot/aura-owner-template.bin'
 PUBLIC = 'var/lib/aurora/secboot/keys/stage2.pub'
-SIGNER = 'usr/share/aura/tools/secboot_sign.py'
+
+
+def signer_path(packages):
+    owner = Path('usr/share/aura/tools/owner_secboot_sign.py')
+    if (packages / owner).is_symlink():
+        raise ValueError('expected a regular owner signing tool')
+    return owner if (packages / owner).exists() else owner.with_name('secboot_sign.py')
 
 
 def prepare(work, fixtures, release, packages, kernel, guest, verity, modules_root):
@@ -62,7 +68,7 @@ def prepare(work, fixtures, release, packages, kernel, guest, verity, modules_ro
         shutil.copy2(packages / 'usr/share/aurora/stage2-sign-hook', root / 'usr/share/aurora')
         shutil.copyfile(root / PUBLIC, fixtures / 'offline-test.pub')
         shutil.copy2(packages / 'usr/lib/aurora-boot/u-boot-nodtb.bin', fixtures)
-        subprocess.run([sys.executable, '-I', packages / SIGNER, 'fill-stage2-key',
+        subprocess.run([sys.executable, '-I', packages / signer_path(packages), 'fill-stage2-key',
                         '--pub', root / PUBLIC, packages / TEMPLATE, fixtures / 'aura.bin'], check=True)
     else:
         for ext in ('key', 'pub'):
@@ -206,7 +212,7 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
     if packages:
         empty_head = (packages / TEMPLATE).read_bytes()
         case.put('/' + TEMPLATE, empty_head)
-        case.put('/' + SIGNER, (packages / SIGNER).read_bytes())
+        case.put('/' + str(signer_path(packages)), (packages / signer_path(packages)).read_bytes())
         case.put('/' + PUBLIC, (root / PUBLIC).read_bytes())
         case.env.update(AURA='/' + TEMPLATE, AURA_OWNER_PUBLIC_KEY='/' + PUBLIC)
     summary = chosen / 'aurora,boot-security'
