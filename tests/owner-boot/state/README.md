@@ -4,7 +4,7 @@ This storage experiment checks Linux's
 [dm-integrity and dm-crypt](https://docs.kernel.org/admin-guide/device-mapper/dm-integrity.html)
 on an ARM64 guest. Cryptsetup marks the LUKS2
 [`--integrity` option as experimental](https://man7.org/linux/man-pages/man8/cryptsetup-luksFormat.8.html).
-Keep it separate from the [desktop](../desktop/README.md), production data
+Keep this experiment separate from desktop images, production data
 and any installed volumes.
 
 Run `tests/owner-boot/state/test` as an ordinary user on Fedora ARM64.

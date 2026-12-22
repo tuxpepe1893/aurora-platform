@@ -178,7 +178,7 @@ direct UKI trial with an encrypted home, an active Wayland session and
 a separate same-owner publication rehearsal. The [storage test](state/README.md)
 checks authenticated sector writes and recovery using disposable disks.
 
-## Physical owner trial on the J715
+## First physical owner trial on the J715 (kernel 79)
 
 A separate owner-key test on a 15-inch M4 MacBook Air (T8132, J715)
 ran Fedora 45 with kernel `7.3.0-79.fc45.aurora.aarch64`. It used the
@@ -205,3 +205,19 @@ fallback and keep SEP in audit mode in this situation.
 The encrypted Btrfs root remained writable. This run did not test a
 physical fallback, strict SEP unlock, an authenticated root on the Mac,
 Apple Recovery after disk changes or a second model.
+
+## Follow-up on the same J715 (kernel 86)
+
+Fedora 45 booted normally with kernel `7.3.0-86.fc45.aurora.aarch64`,
+the distribution Aura b23.1 package and a separate enforcing owner
+template. Both stored Stage 2 images now enforce payload verification
+and trust the current signed UKI. The measured EFI image and device
+tree matched the installed release. Stage 1, Stage 2 and U-Boot all
+enforced verification with advisory zero. The kernel change reused
+the committed Stage 2, so the original receipt was retained.
+
+The early unlock policy required the verified chain. The system reached
+the desktop without asking for the disk passphrase, and an independent
+Secure Enclave token check passed. The encrypted root remained writable.
+This was an owner-key boot on one Mac. The VM results above do not
+qualify physical fallback, a verified root on hardware or migration.
