@@ -21,8 +21,12 @@ fi
 case "$1" in
     unlock)
         [[ $(< /sys/block/vdc/serial) == persistent && $(< /sys/block/vdc/ro) == 0 ]]
-        [[ $(< /sys/block/vdd/serial) == test-key && $(< /sys/block/vdd/ro) == 1 ]]
-        [[ $(< /sys/block/vdd/size) == 1 ]]
+        [[ $(< /sys/block/vdd/ro) == 1 ]]
+        if [[ -f /etc/guest-desktop && -f /etc/direct-init ]]; then
+            [[ $(< /sys/block/vdd/serial) == root-B ]]
+        else
+            [[ $(< /sys/block/vdd/serial) == test-key && $(< /sys/block/vdd/size) == 1 ]]
+        fi
         uuid=$(blkid -s UUID -o value /dev/vdc)
         [[ -n $uuid && $(blkid -s TYPE -o value /dev/vdc) == crypto_LUKS ]]
         if [[ $uuid != "$(< "$uuid_file")" ]]; then
@@ -34,7 +38,23 @@ case "$1" in
             epoch=$(< /etc/guest-epoch)
             if (( $(date +%s) < epoch )); then date -u -s "@$epoch"; fi
         fi
-        cryptsetup open --type luks2 --key-file /dev/vdd /dev/vdc persistent
+        if [[ -f /etc/guest-desktop && -f /etc/direct-init ]]; then
+            # Configure the console before announcing readiness. Changing
+            # tty attributes after the prompt can echo or flush fast input.
+            exec 3</dev/console
+            tty_mode=$(stty -g <&3)
+            stty -echo <&3
+            printf 'Enter passphrase for /dev/vdc: '
+            if ! IFS= read -r -t 45 answer <&3; then answer=; fi
+            stty "$tty_mode" <&3
+            exec 3<&-
+            echo
+            [[ -n $answer ]]
+            printf %s "$answer" | cryptsetup open --type luks2 --tries 1 --key-file - /dev/vdc persistent
+            unset answer
+        else
+            cryptsetup open --type luks2 --key-file /dev/vdd /dev/vdc persistent
+        fi
         ;;
     mounted)
         grep -qx persistent /sys/block/dm-1/dm/name

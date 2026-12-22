@@ -154,6 +154,14 @@ This small fixture does not migrate a writable Fedora install, verify the
 user's files, provide an updater for two system slots or establish rollback
 policy for deployment.
 
+## Additional offline tests
+
+The [minimal rollback tests](rollback/README.md) exercise signed root
+selection and recovery. The [GNOME tests](desktop/README.md) repeat the
+direct UKI trial with an encrypted home, an active Wayland session and
+a separate same-owner publication rehearsal. The [storage test](state/README.md)
+checks authenticated sector writes and recovery using disposable disks.
+
 ## Physical owner trial on the J715
 
 A separate owner-key test on a 15-inch M4 MacBook Air (T8132, J715)

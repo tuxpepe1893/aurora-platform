@@ -2,40 +2,10 @@
 # SPDX-License-Identifier: MIT
 # Both root policies and the one-shot decision logic live in the signed
 # initramfs. The firmware-visible ESP stays read-only during the test.
-: "${work:?}" "${here:?}" "${root:?}" "${keys:?}" "${release:?}" "${install_tool:?}" "${cli[0]:?}"
+: "${work:?}" "${here:?}" "${root:?}" "${keys:?}" "${release:?}" "${cli[0]:?}"
 [[ $work == /tmp/aurora-rollback.* && $PWD == "$work" && $EUID != 0 ]]
-"$install_tool" -D "$work/early" -l -a dd cmp cp mkdir
-install -m644 "$here/direct-init" early/etc/direct-init
-install -m644 "$here/trial-init" early/etc/trial-init
-install -m644 A.expected early/etc/expected-A
-install -m644 B.expected early/etc/expected-B
-printf '%s\n' "$release" >early/etc/expected-kernel
-# shellcheck source=trial-records
-source "$here/trial-records"
-make_trial_records early
-
-# There is no single roothash= argument for the stock generator. Provide
-# the instance that verify-guest.service requires in this initramfs only.
-unit=early/usr/lib/systemd/system/systemd-veritysetup@root.service
-rm "$unit.d/precheck.conf"
-cat >"$unit" <<'UNIT'
-[Unit]
-Description=Select and activate one of two signed guest roots
-DefaultDependencies=no
-Requires=dev-vdb1.device dev-vdb2.device dev-vde1.device dev-vde2.device dev-vdf.device
-After=dev-vdb1.device dev-vdb2.device dev-vde1.device dev-vde2.device dev-vdf.device
-Before=sysroot.mount
-FailureAction=poweroff-force
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/libexec/verify-guest direct
-StandardOutput=tty
-StandardError=tty
-TTYPath=/dev/console
-UNIT
-chmod 644 "$unit"
+# shellcheck source=direct-policy
+source "$here/direct-policy" early
 (cd early && find . -print0 | cpio --quiet --null -o -H newc --owner=0:0 | gzip -1) >"$root/boot/initramfs-$release.img"
 printf '%s\n' 'console=ttyAMA0 loglevel=3 aurora_efi_guest=1 aurora_direct_trial=1 systemd.log_target=console systemd.log_level=warning systemd.show_status=no root=/dev/mapper/root ro rootfstype=ext4 rootflags=noload rd.timeout=25' >"$root/etc/kernel/cmdline"
 "${cli[@]}" uki build "$release" --output /direct.efi

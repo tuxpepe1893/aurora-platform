@@ -1,0 +1,87 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Sourced only by the KVM test. The two root disks are already staged.
+set -euo pipefail
+: "${work:?}" "${base:?}" "${root:?}" "${here:?}" "${release:?}" "${keys:?}" "${fallback:?}" "${ready_b:?}"
+[[ $EUID != 0 && $PWD == "$work" && $work == "$base"/desktop-trial.???????? ]]
+[[ $base == */sealed.???????? && -O $base && $(stat -c %a "$base") == 700 ]]
+[[ $root == "$base/build" && ! -L $root && ! -L $base/initrd ]]
+[[ -z $(find "$root" -type l -print -quit) ]]
+export HOME=$work TMPDIR=$work
+cp -a --reflink=auto "$root" owner
+cp -a --reflink=auto "$base/initrd" initrd
+cp "$base"/{A.hash,B.hash} .
+cli=("$here/../../../secboot/aurora-secboot" --root "$work/owner")
+
+# The older signed policy only permits A. Give it separate records for
+# a retired generation of the same pair so a stale confirmation has the
+# right hashes, kernel and volume but the wrong generation.
+mv initrd/etc/trial candidate-records
+cmp candidate-records/good early/etc/trial/good
+# shellcheck source=../rollback/trial-records
+source "$here/trial-records"
+make_trial_records initrd
+cp initrd/etc/trial/good legacy.img
+if cmp -s legacy.img candidate-records/good; then exit 1; fi
+mv initrd/etc/expected-B retired-B
+echo 'select_trial() { return 1; }' >initrd/etc/trial-init
+(cd initrd && find . -print0 | cpio --quiet --null -o -H newc --owner=0:0 | gzip -1) \
+    >"owner/boot/initramfs-$release.img"
+"${cli[@]}" uki build "$release" --output /previous.efi
+previous=$work/owner/previous.efi
+candidate=$work/owner/direct.efi
+cmp "$candidate" "$root/direct.efi"
+loader=$work/owner/boot/efi/EFI/BOOT/BOOTAA64.EFI
+for image in "$previous" "$candidate"; do sbverify --cert "$keys/db.crt" "$image"; done
+
+# This allowlist and floor are held by the external test runner. They do
+# not simulate unforgeable storage on the guest or change firmware policy.
+digest() {
+    local line
+    line=$(sha256sum "$1")
+    printf '%s\n' "${line%% *}"
+}
+declare -ar approved=("" "$(digest "$previous")" "$(digest "$candidate")")
+[[ ${approved[1]} =~ ^[0-9a-f]{64}$ && ${approved[2]} =~ ^[0-9a-f]{64}$ ]]
+[[ ${approved[1]} != "${approved[2]}" ]]
+floor=1
+authorize() {
+    local generation=$1 image=$2
+    [[ $generation == 1 || $generation == 2 ]] || return 1
+    (( generation >= floor )) && [[ $(digest "$image") == "${approved[generation]}" ]]
+}
+publish() {
+    local generation=$1 image=$2
+    authorize "$generation" "$image" || return 1
+    "${cli[@]}" enable --uki "$image"
+    cmp "$image" "$loader"
+    # Model offline ESP publication by replacing a complete file image.
+    # Never use mtools on a device or an installed EFI filesystem.
+    cp --reflink=auto esp.img staged.img
+    mcopy -o -i staged.img "$loader" ::/EFI/BOOT/BOOTAA64.EFI
+    mtype -i staged.img ::/EFI/BOOT/BOOTAA64.EFI | cmp "$image" -
+    fsck.fat -n staged.img
+    sync staged.img
+    mv staged.img esp.img
+    sync .
+    esp_hash=$(sha256sum esp.img)
+    echo "PASS published signed generation $generation"
+}
+publish 1 "$previous"
+direct_boot published-a "${fallback}A" spent
+publish 2 "$candidate"
+cp legacy.img trial.img
+direct_boot retired-record "${fallback}AA" legacy
+cp candidate-records/armed trial.img
+direct_boot failed-update "TRIAL consumed\n$ready_b\nTRIAL health-failure\n${fallback}AAA" spent fail-health
+publish 1 "$previous"
+direct_boot restored-a "${fallback}AAAA" spent
+publish 2 "$candidate"
+cp candidate-records/armed trial.img
+direct_boot accepted-update "TRIAL consumed\n$ready_b\nTRIAL committed\nPASS systemd B luks2=AAAAB" good
+floor=2
+if publish 1 "$previous" || publish 2 "$previous"; then exit 1; fi
+[[ $(sha256sum esp.img) == "$esp_hash" ]]
+cmp "$candidate" "$loader"
+echo 'PASS external test policy refused the older signed UKI and a mislabeled copy'
+direct_boot confirmed-update "TRIAL confirmed\n$ready_b\nPASS systemd B luks2=AAAABB" good

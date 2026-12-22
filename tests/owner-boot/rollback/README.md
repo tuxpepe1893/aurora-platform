@@ -266,3 +266,8 @@ failure needs separate recovery. Replaying an old record can change
 selection. This is a small guest health check with a disposable key.
 It provides no production key delivery, authenticated writable data,
 release floor, desktop health policy or physical Stage 2 fallback.
+
+The [GNOME trial](../desktop/README.md#one-shot-gnome-trial) reuses the
+signed selection policy and case matrix with dracut, a console unlock
+and a real desktop session. The [state experiment](../state/README.md)
+tests authenticated writable data separately.

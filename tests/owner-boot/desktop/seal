@@ -7,7 +7,8 @@ export LC_ALL=C PATH=/usr/bin:/usr/sbin:/bin
 [[ $EUID -ne 0 ]]
 mode=direct
 if [[ ${1:-} == --dracut ]]; then mode=dracut; shift; fi
-[[ $# -eq 4 || ( $mode == direct && $# -eq 5 ) ]] || { echo "usage: seal [--dracut] FIXTURE MODULES VERITYSETUP VIRT_FIRMWARE_ROOT [SEALED_A]" >&2; exit 2; }
+if [[ ${1:-} == --trial ]]; then mode=trial; shift; fi
+[[ ( $# -eq 4 && $mode != trial ) || ( $# -eq 5 && $mode != dracut ) ]] || { echo "usage: seal [--dracut|--trial] FIXTURE MODULES VERITYSETUP VIRT_FIRMWARE_ROOT [SEALED_A]" >&2; exit 2; }
 base=$(dirname "$(realpath "$0")")
 platform=$(realpath "$base/../../..")
 source_dir=$(realpath -e "$1")
@@ -29,7 +30,27 @@ cp --reflink=auto "$source_dir"/{state.img,key.img,system.ext4,state.uuid} .
 [[ $(stat -c %s system.ext4) == 12884901888 ]]
 [[ $(cryptsetup luksUUID state.img) == "$(<state.uuid)" ]]
 e2fsck -fn system.ext4
-if [[ $mode == dracut ]]; then
+if [[ $mode == trial ]]; then
+    for file in key.img state.uuid release system.ext4 initrd/etc/guest-desktop; do
+        [[ -f $prior/$file && ! -L $prior/$file ]]
+    done
+    cmp "$prior/key.img" key.img
+    cmp "$prior/state.uuid" state.uuid
+    cmp "$prior/release" <(printf '%s\n' "$release")
+    cmp "$prior/release" "$prior/initrd/etc/guest-desktop"
+    cp --reflink=auto "$prior/system.ext4" previous.ext4
+    [[ $(stat -c %s previous.ext4) == 12884901888 ]]
+    e2fsck -fn previous.ext4
+    # Use a readable, labeled pair prepared for this version of the harness.
+    for img in previous.ext4 system.ext4; do
+        slot=A
+        if [[ $img == system.ext4 ]]; then slot=B; fi
+        debugfs -R 'cat /etc/slot' "$img" | grep -qx "$slot"
+        debugfs -R 'cat /usr/libexec/desktop-check' "$img" | cmp "$base/session-check" -
+        debugfs -R 'cat /usr/libexec/trial-commit' "$img" | cmp "$base/../rollback/trial-commit" -
+    done
+    "$base/seal-dracut" "$modules" "$verity" --trial
+elif [[ $mode == dracut ]]; then
     "$base/seal-dracut" "$modules" "$verity"
 else
     mkdir -p initrd/{dev,proc,sys,run,etc,tmp,usr/{bin,lib,lib64},sysroot}
@@ -68,7 +89,7 @@ sed 's/^KEY_OWNER=aurora/KEY_OWNER=owner/' "$platform/secboot/secboot.conf" >"$r
 cp /usr/lib/os-release "$root/etc/os-release"
 cp "$stub" "$root$stub"
 cp "$modules/vmlinuz" "$root/usr/lib/modules/$release/vmlinuz"
-if [[ $mode == dracut ]]; then
+if [[ $mode != direct ]]; then
     cp cmdline "$root/etc/kernel/cmdline"
 else
     echo 'console=ttyAMA0 earlycon=pl011,0x9000000 aurora_efi_guest=1 systemd.show_status=no systemd.getty_auto=no ro enforcing=1' >"$root/etc/kernel/cmdline"

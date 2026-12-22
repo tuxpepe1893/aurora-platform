@@ -31,15 +31,16 @@ the same kernel build for both system images.
   512-byte `key.img` as the separate test key. Use a copy of the first
   boot's data volume and its key when preparing B. The test checks that
   the first home marker survives.
-- Install `session-check` as /usr/libexec/desktop-check, install its
-  service and enable it for multi-user.target. For QEMU only, add a
+- Install `session-check` as /usr/libexec/desktop-check and
+  `session-check.service` as `desktop-check.service`. Enable it for
+  multi-user.target. For QEMU only, add a
   drop-in to aurora-stage2-commit.service with `ConditionVirtualization=!vm`
   under [Unit]. No Apple boot trial exists in this virtual machine.
   Keep this fixture configuration out of installation images.
 - The probe requires GNOME Shell, GDM, a Wayland session, the active
   color service, SELinux enforcing, the expected device mappings and
-  no failed system units. Add workload checks inside the verified guest
-  before declaring success if testing specific application packages.
+  no failed system units. Testing an application's behavior requires a
+  separate workload check in the verified guest.
 
 ## Host procedure
 
@@ -113,3 +114,85 @@ disk explicitly. Automatic recovery across kernels is a separate test.
 The signed UUID identifies the intended guest volume. It cannot establish
 the authenticity or freshness of the writable contents. The disposable
 key drive, synthetic account and guest service are only for this VM.
+
+## One-shot GNOME trial
+
+Use the Fedora dracut procedure above. Before labeling **both** images,
+also install `../rollback/trial-commit` as `/usr/libexec/trial-commit`
+with mode 0755. Keep the same synthetic machine ID and user in A and B.
+Prepare B using the successful restored session's `state.img` alongside
+A's `key.img` and `state.uuid`. Include the same shutdown archive and
+the updated `session-check`. The initial volume must be a 3 GiB LUKS2
+file with a single disposable key slot. Install OpenSSL on the host.
+Allow 2560 MiB of guest RAM. Use a filesystem with reflink support
+to avoid allocating the full size of every 12 GiB disk copy.
+
+```sh
+"$testdir/seal" --trial "$fixture_b" "$modules" "$veritysetup" "$firmware" "$sealed_a"
+"$testdir/boot-trial" "$sealed_pair"
+```
+
+The pair contains two GPT images with dm-verity trees. The signed
+initramfs carries both hashes, the kernel release, the volume UUID and
+the permitted one-shot trial records. Each run replaces the key on
+a private copy of the LUKS2 file with a random disposable passphrase.
+The VM has no key disk. The host answers each serial console prompt
+only after seeing verification and unlock events for the same root.
+The guest suppresses terminal echo before prompting. The test rejects
+any unexpected prompt, missing prompt or echoed passphrase.
+
+The [direct UKI cases](../rollback/README.md) exercise eleven scenarios
+and twelve kernel starts with the same read-only ESP. Each desktop
+session checks the actual kernel, the read-only verified root, the
+encrypted mount, SELinux enforcement, system services, the locked
+test account and active Wayland. A deliberately failed B session
+triggers an orderly systemd reboot after the session starts and
+before confirmation. The same QEMU process must then reach A with
+the previous user's marker intact. A healthy trial confirms B after
+the home history has been synced. The final history must read
+`AAABBAAAA`. Both broken roots and an unrelated encrypted volume
+must stop before any unlock prompt. Every started desktop must
+unmount and detach both mappings at shutdown.
+
+## Offline publication rehearsal
+
+The optional publication test needs `fsck.fat` and the intact private
+directory produced by `seal --trial`. It uses only disposable test keys.
+
+```sh
+"$testdir/boot-trial" --publish "$sealed_pair"
+```
+
+Both GPT images are already present. The harness signs an earlier
+A-only policy and verifies it and the candidate A/B policy with the
+same owner certificate. It runs `aurora-secboot --root` in a disposable
+directory. Before each switch it copies the selected loader to a
+staging FAT image, checks its exact bytes and filesystem, and replaces
+the previous image file. The test then boots that image with Secure
+Boot enabled. It keeps the firmware variables, root images and encrypted
+user state across all six cases.
+
+1. Boot A under the earlier policy.
+2. Publish the new policy. An old confirmation for the same roots and
+   volume must leave A selected.
+3. Arm B and fail its desktop health check. The guest must return to A.
+4. Explicitly restore and boot the previous signed loader.
+5. Publish again, arm B, confirm it from a healthy session and advance
+   the **external test runner's** minimum generation.
+6. Reject the older signed UKI and the same UKI mislabeled as current
+   in the runner, then cold boot B and check the history `AAAABB`.
+
+The test runner pins the two exact UKI hashes in memory. Its generation
+floor is a model. The firmware still trusts the older signed UKI. The
+ordinary [secure path](../../../secboot/README.md) installs a single
+default loader. A real updater needs an independently authenticated
+release policy, durable rollback protection, recoverable writes to the
+actual ESP and a separate boot path if the common kernel or initramfs
+fails. An A/B root choice alone cannot repair that shared boot path.
+
+The desktop still uses ordinary LUKS2 for writable state. A production
+layout needs verified release contents, controlled writable configuration,
+backward-compatible state changes and an independent restore test.
+The [authenticated state experiment](../state/README.md) checks sector
+integrity separately. No experiment here migrates an installed system,
+qualifies hardware unlock or verifies a production update service.

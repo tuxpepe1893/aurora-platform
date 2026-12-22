@@ -2,12 +2,29 @@
 # SPDX-License-Identifier: MIT
 # One signed UKI on a read-only ESP. The guest chooses between two
 # verified roots and owns the 4 KiB trial record until the next rearm.
-: "${cpu[0]:?}" "${work:?}" "${root:?}" "${keys:?}" "${fw:?}"
-[[ $work == /tmp/aurora-rollback.* && $PWD == "$work" && $EUID != 0 ]]
+: "${cpu[0]:?}" "${work:?}" "${root:?}" "${keys:?}" "${fw:?}" "${here:?}"
+set -euo pipefail
+[[ $PWD == "$work" && $EUID != 0 ]]
+desktop=no
+timeout=240s
+machine=(-smp 2 -m 1024)
+key_device=(-drive 'if=none,id=guestkey,format=raw,file=key.img,readonly=on'
+            -device 'virtio-blk-pci,drive=guestkey,serial=test-key')
+blocks=12288
+if [[ ${1:-} == --desktop ]]; then
+    [[ $work == */desktop-trial.???????? ]]
+    desktop=yes
+    timeout=900s
+    machine=(-smp 3 -m 2560 -device virtio-gpu-pci -device qemu-xhci -device usb-kbd -device usb-tablet)
+    key_device=()
+    blocks=3145728
+else
+    [[ $work == /tmp/aurora-rollback.* ]]
+    mkfs.fat -C -F 32 esp.img 131072
+    mmd -i esp.img ::/EFI ::/EFI/BOOT
+    mcopy -i esp.img "$root/direct.efi" ::/EFI/BOOT/BOOTAA64.EFI
+fi
 sbverify --cert "$keys/db.crt" "$root/direct.efi"
-mkfs.fat -C -F 32 esp.img 131072
-mmd -i esp.img ::/EFI ::/EFI/BOOT
-mcopy -i esp.img "$root/direct.efi" ::/EFI/BOOT/BOOTAA64.EFI
 mtype -i esp.img ::/EFI/BOOT/BOOTAA64.EFI | cmp "$root/direct.efi" -
 esp_hash=$(sha256sum esp.img)
 for record in spent armed good; do
@@ -16,19 +33,33 @@ done
 cp early/etc/trial/spent trial.img
 truncate -s 4096 extra.img
 for slot in A B; do
-    # Last 4 KiB of the 48 MiB data partition following the 1 MiB gap.
-    cp "$slot.gpt" "$slot-damaged.gpt"
-    dd if=/dev/urandom of="$slot-damaged.gpt" bs=4096 count=1 seek=12543 conv=notrunc status=none
+    # Last 4 KiB of the data partition following the 1 MiB gap.
+    cp --reflink=auto "$slot.gpt" "$slot-damaged.gpt"
+    dd if=/dev/urandom of="$slot-damaged.gpt" bs=4096 count=1 seek=$((256 + blocks - 1)) conv=notrunc status=none
 done
 # A different UUID with the same disposable key must stop before unlock.
 truncate -s 64M foreign.img
-cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img foreign.img
+if [[ $desktop == yes ]]; then
+    printf %s "${passphrase:?}" | cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file - foreign.img
+else
+    cryptsetup luksFormat --batch-mode --type luks2 --pbkdf-memory 65536 --key-file key.img foreign.img
+fi
+run_guest() {
+    local prompts=$1
+    shift
+    if [[ $desktop == yes ]]; then
+        python3 -ISB "$here/../desktop/trial-console" "$prompts" "$@" <<<"$passphrase"
+    else
+        "$@"
+    fi
+}
 direct_boot() {
     local name=$1 expected=$2 after=$3 fault=${4:-}
-    local a=A.gpt b=B.gpt state=state.img before
+    local a=A.gpt b=B.gpt state=state.img before prompts=1
     local -a extra=()
     case $fault in
         fail-health)
+            prompts=2
             extra=(-drive 'if=none,id=injection,format=raw,readonly=on,file=extra.img'
                    -device 'virtio-blk-pci,drive=injection,serial=fail-health') ;;
         damaged) b=B-damaged.gpt ;;
@@ -38,11 +69,12 @@ direct_boot() {
         *) exit 2 ;;
     esac
     if [[ $expected != *'PASS systemd'* ]]; then
+        prompts=0
         before=$(sha256sum state.img foreign.img)
     fi
     echo "Boot $name"
-    timeout -k 5s 240s qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
-        "${cpu[@]}" -smp 2 -m 1024 -no-user-config -nodefaults \
+    run_guest "$prompts" timeout -k 5s "$timeout" qemu-system-aarch64 -machine virt,acpi=off,gic-version=3 \
+        "${cpu[@]}" "${machine[@]}" -no-user-config -nodefaults \
         -display none -nic none -serial stdio -monitor none \
         -drive "if=pflash,unit=0,format=raw,readonly=on,file=$fw" \
         -device virtio-rng-pci -device uefi-vars-sysbus,jsonfile=vars.json \
@@ -52,8 +84,7 @@ direct_boot() {
         -device virtio-blk-pci,drive=root-A,serial=root-A \
         -drive "if=none,id=data,format=raw,file=$state" \
         -device virtio-blk-pci,drive=data,serial=persistent \
-        -drive if=none,id=guestkey,format=raw,file=key.img,readonly=on \
-        -device virtio-blk-pci,drive=guestkey,serial=test-key \
+        "${key_device[@]}" \
         -drive "if=none,id=root-B,format=raw,file=$b,readonly=on" \
         -device virtio-blk-pci,drive=root-B,serial=root-B \
         -drive if=none,id=trial,format=raw,file=trial.img \
@@ -73,11 +104,11 @@ direct_boot() {
         [[ $(sha256sum state.img foreign.img) == "$before" ]]
         if grep -aEq 'DRACUT opening|DRACUT mounted|PASS systemd|TRIAL committed' "$name.log"; then exit 1; fi
     fi
-    if [[ $after == torn ]]; then
-        cmp torn.img trial.img
-    else
-        cmp "early/etc/trial/$after" trial.img
-    fi
+    if [[ $desktop == yes ]]; then check_session "$name" "$expected" "$fault"; fi
+    case "$after" in
+        torn|legacy) cmp "$after.img" trial.img ;;
+        *) cmp "early/etc/trial/$after" trial.img ;;
+    esac
     [[ $(sha256sum esp.img) == "$esp_hash" ]]
 }
 start_a='DRACUT direct A secure-boot=1'
@@ -86,6 +117,11 @@ ready_a="$start_a\nDRACUT verified A\nDRACUT opening A state\nDRACUT mounted A l
 ready_b="$start_b\nDRACUT verified B\nDRACUT opening B state\nDRACUT mounted B luks2"
 fallback="TRIAL fallback\n$ready_a\nPASS systemd A luks2="
 rejected_b="$start_b\nDRACUT refused B integrity"
+if [[ $desktop == yes && ${publication:-no} == yes ]]; then
+    # shellcheck source=../desktop/publish-trial
+    source "$here/../desktop/publish-trial"
+    return
+fi
 direct_boot baseline "${fallback}A" spent
 cp early/etc/trial/armed trial.img
 direct_boot late-failure "TRIAL consumed\n$ready_b\nTRIAL health-failure\n${fallback}AA" spent fail-health

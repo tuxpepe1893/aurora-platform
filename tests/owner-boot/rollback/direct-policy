@@ -1,0 +1,48 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Configure the same signed selection policy for minimal and GNOME guests.
+# The caller has already built both GPT disks and the private dracut tree.
+set -euo pipefail
+: "${here:?}" "${release:?}"
+[[ $EUID != 0 && $PWD == "$TMPDIR" && ( $1 == early || $1 == initrd ) ]]
+dir=$1
+[[ -f $dir/etc/initrd-release && ! -L $dir ]]
+/usr/lib/dracut/dracut-install -D "$PWD/$dir" -l -a dd cmp cp mkdir
+install -m644 "$here/direct-init" "$dir"/etc/direct-init
+install -m644 "$here/trial-init" "$dir"/etc/trial-init
+install -m644 A.expected "$dir"/etc/expected-A
+install -m644 B.expected "$dir"/etc/expected-B
+printf '%s\n' "$release" >"$dir"/etc/expected-kernel
+# shellcheck source=trial-records
+source "$here/trial-records"
+make_trial_records "$dir"
+
+# There is no single roothash= argument for the stock generator. Provide
+# the instance that verify-guest.service requires in this initramfs only.
+unit=$dir/usr/lib/systemd/system/systemd-veritysetup@root.service
+rm "$unit.d/precheck.conf"
+devices='dev-vdb1.device dev-vdb2.device'
+if [[ -f $dir/etc/guest-desktop ]]; then
+    # The desktop prompts on the console and has no test-key disk.
+    devices+=' dev-vdd1.device dev-vdd2.device dev-vde.device'
+else
+    devices+=' dev-vde1.device dev-vde2.device dev-vdf.device'
+fi
+cat >"$unit" <<UNIT
+[Unit]
+Description=Select and activate one of two signed guest roots
+DefaultDependencies=no
+Requires=$devices
+After=$devices
+Before=sysroot.mount
+FailureAction=poweroff-force
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/verify-guest direct
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+UNIT
+chmod 644 "$unit"

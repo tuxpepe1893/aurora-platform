@@ -1,0 +1,89 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Keep the signed pair and the original state image unchanged for reruns.
+set -euo pipefail
+umask 077
+export LC_ALL=C PATH=/usr/bin:/usr/sbin:/bin
+publication=no
+if [[ ${1:-} == --publish ]]; then publication=yes; shift; fi
+[[ $EUID != 0 && $# == 1 && -d $1 && ! -L $1 ]]
+here=$(dirname "$(realpath "$0")")/../rollback
+cd -- "$1"
+base=$PWD
+root=$base/build
+keys=$root/var/lib/aurora/secboot/keys
+for file in esp.img vars.json A.gpt B.gpt state.img key.img release \
+    initrd/etc/trial/{armed,spent,good} build/direct.efi build/var/lib/aurora/secboot/keys/db.crt; do
+    [[ -f $file && ! -L $file && -s $file ]]
+done
+release=$(<release)
+[[ $release =~ ^[a-zA-Z0-9+._-]+$ ]]
+for image in A.gpt B.gpt; do
+    [[ $(stat -c %s "$image") == $((12418 * 1024 * 1024)) ]]
+done
+[[ $(stat -c %s key.img) == 512 ]]
+work=$(mktemp -d "$base"/desktop-trial.XXXXXXXX)
+echo "$work"
+mkdir -p "$work/early/etc"
+cp -r initrd/etc/trial "$work/early/etc/"
+cp --reflink=auto A.gpt B.gpt state.img esp.img vars.json "$work/"
+cd "$work"
+cpu=(-cpu host -accel kvm)
+fw=/usr/share/edk2/aarch64/QEMU_EFI-qemuvars-pflash.raw
+
+# Use one random disposable passphrase on this private copy only. No key
+# device, command-line secret, persistent passphrase file or host mapping.
+[[ -f state.img && ! -L state.img && ! state.img -ef "$base/state.img" ]]
+[[ $(stat -c %s state.img) == 3221225472 ]]
+one_key_slot() {
+    cryptsetup luksDump --dump-json-metadata state.img |
+        python3 -ISB -c 'import json,sys; sys.exit(len(json.load(sys.stdin)["keyslots"]) != 1)'
+}
+one_key_slot
+passphrase=$(openssl rand -hex 32)
+[[ $passphrase =~ ^[a-f0-9]{64}$ ]]
+printf %s "$passphrase" | cryptsetup luksChangeKey --batch-mode --pbkdf-memory 65536 \
+    --key-file "$base/key.img" state.img -
+one_key_slot
+printf %s "$passphrase" | cryptsetup open --test-passphrase --type luks2 --key-file - state.img
+echo 'PASS one disposable LUKS2 slot on a private copy'
+
+# The shared harness checks the early verification sequence, home history,
+# the ESP and the trial bytes. Check each desktop session and final cleanup.
+check_session() {
+    local name=$1 expected=$2 fault=$3 slot
+    local log=$name.log
+    if grep -aEq 'Failed unmounting|Unable to finalize remaining DM|Failed at step CONFIGURATION_DIRECTORY' "$log"; then
+        return 1
+    fi
+    if [[ $expected != *'PASS systemd'* ]]; then
+        if grep -aEq 'Switching root|DESKTOP-' "$log"; then return 1; fi
+        return
+    fi
+    slot=${expected##*PASS systemd }
+    slot=${slot%% *}
+    local -a sessions=("$slot")
+    if [[ $fault == fail-health ]]; then sessions=(B A); fi
+    tr -d '\r' <"$log" | grep -aE '^DESKTOP-' >"$name.desktop"
+    [[ $(tr -d '\r' <"$log" | grep -aFxc "$release") == "${#sessions[@]}" ]]
+    for slot in "${sessions[@]}"; do
+        printf '%s\n' DESKTOP-CHECK DESKTOP-ROOT-AND-STATE DESKTOP-SELINUX-ENFORCING \
+            DESKTOP-RESTORED "DESKTOP-WAYLAND $slot"
+        if [[ $slot == B && $fault == fail-health ]]; then
+            printf '%s\n' 'DESKTOP-EXIT 1'
+        else
+            printf '%s\n' DESKTOP-PASS 'DESKTOP-EXIT 0'
+        fi
+        printf '%s\n' DESKTOP-DETACHED
+    done >"$name.sessions"
+    diff -u "$name.sessions" "$name.desktop"
+    cat "$name.desktop"
+}
+
+# shellcheck source=../rollback/direct-cases
+source "$here/direct-cases" --desktop
+if [[ $publication == yes ]]; then
+    echo 'PASS isolated same-owner GNOME publication rehearsal'
+else
+    echo 'PASS automatic recovery of the signed GNOME desktop'
+fi

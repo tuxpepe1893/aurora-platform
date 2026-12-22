@@ -6,16 +6,37 @@ grep -qw aurora_efi_guest=1 /proc/cmdline
 [[ $EUID -eq 0 && -c /dev/ttyAMA0 ]]
 exec >/dev/ttyAMA0 2>&1
 echo DESKTOP-CHECK
+trial=no
+if grep -qw aurora_direct_trial=1 /proc/cmdline; then
+    trial=yes
+fi
+# shellcheck disable=SC2329 # Registered as an EXIT trap below.
+finish() {
+    local rc=$1
+    echo "DESKTOP-EXIT $rc"
+    # The trial drop-in asks systemd to reboot on failure. A simultaneous
+    # poweroff request would race the automatic return to A.
+    if (( rc != 0 )) && [[ $trial == yes && -f /run/trial/device ]]; then
+        exit "$rc"
+    fi
+    systemctl --no-block poweroff
+}
+
 trap 'echo "desktop line $LINENO"' ERR
-trap 'echo DESKTOP-EXIT "$?"; systemctl --no-block poweroff' EXIT
+trap 'finish "$?"' EXIT
 uname -r
 findmnt -n -o SOURCE,FSTYPE,OPTIONS /
 findmnt -n -o SOURCE,FSTYPE,OPTIONS /var
 if grep -qw aurora_dracut_guest=1 /proc/cmdline; then
     grep -qx root /sys/block/dm-0/dm/name
-    grep -qx A /etc/slot
-    grep -qx A /run/checked-root
-    grep -qx A /run/checked-state
+    slot=$(< /etc/slot)
+    [[ $slot == A || ( $trial == yes && $slot == B ) ]]
+    grep -qx "$slot" /run/checked-root
+    grep -qx "$slot" /run/checked-state
+    [[ $(findmnt -rn -o VFS-OPTIONS /) == ro,* ]]
+    if [[ $trial == yes && $slot == B && -f /run/trial/device ]]; then
+        test "$(systemctl show desktop-check.service -p FailureAction --value)" = reboot
+    fi
 else
     grep -qx system /sys/block/dm-0/dm/name
 fi
@@ -56,6 +77,29 @@ for ((i=0;i<38;i++)); do
             test "$(systemctl show aurora-stage2-commit.service -p ConditionResult --value)" = no
             test "$(getenforce)" = Enforcing
             sync
+            if [[ $trial == yes ]]; then
+                echo "DESKTOP-WAYLAND $slot"
+                if [[ $slot == B && -f /run/trial/device ]]; then
+                    for node in /sys/block/vd*; do
+                        [[ -r $node/serial && $(<"$node/serial") == fail-health ]] || continue
+                        echo 'TRIAL health-failure'
+                        exit 1
+                    done
+                fi
+                # Only the unprivileged session writes the test history.
+                # shellcheck disable=SC2016
+                history=$(runuser -u vmcheck -- bash -euc '
+                    cd "$HOME"
+                    printf %s "$1" >>.trial-history
+                    cat .trial-history
+                ' _ "$slot")
+                [[ $history =~ ^[AB]+$ ]]
+                sync
+                if [[ $slot == B && -f /run/trial/device ]]; then
+                    /usr/libexec/trial-commit
+                fi
+                printf '\nPASS systemd %s luks2=%s\n' "$slot" "$history"
+            fi
             echo DESKTOP-PASS
             exit 0
         fi

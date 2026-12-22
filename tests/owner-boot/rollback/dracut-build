@@ -47,7 +47,7 @@ printf '%s\n' "${drivers[@]}" >etc/modules-load.d/guest.conf
 if [[ ${1:-} == --desktop ]]; then
     printf '%s\n' "$release" >etc/guest-desktop
     # The virtual ARM machine can start at the Unix epoch without an RTC.
-    /usr/lib/dracut/dracut-install -D "$PWD" -l -a date
+    /usr/lib/dracut/dracut-install -D "$PWD" -l -a date stty
     date +%s >etc/guest-epoch
 fi
 install -m755 /test/dracut-check usr/libexec/verify-guest
