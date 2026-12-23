@@ -67,7 +67,13 @@ select_slot() {
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
         return 1
     fi
-    if [[ -r $SYS_BLOCK/$base/ro && $(< "$SYS_BLOCK/$base/ro") != 0 ]]; then
+    local ro_path=""
+    if [[ -r $SYS_CLASS_BLOCK/$base/ro ]]; then
+        ro_path="$SYS_CLASS_BLOCK/$base/ro"
+    elif [[ -r $SYS_BLOCK/$base/ro ]]; then
+        ro_path="$SYS_BLOCK/$base/ro"
+    fi
+    if [[ -n $ro_path && $(< "$ro_path") != 0 ]]; then
         echo "TRIAL fallback (trial device read-only)"
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
         return 1

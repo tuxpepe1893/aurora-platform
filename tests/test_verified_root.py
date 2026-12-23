@@ -575,6 +575,17 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/armed').read_bytes())
         (self.fx.root / 'sys/class/block/vdf/size').write_text('8\n')
 
+        # 7b. Read-only partition reported under sys/class/block/<part>/ro falls back to A
+        (dev / 'mapper/root').unlink()
+        (self.fx.root / 'sys/class/block/vdf/ro').write_text('1\n')
+        trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
+        r_ro = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_ro.returncode, 0, r_ro.stderr + r_ro.stdout)
+        self.assertIn('trial device read-only', r_ro.stdout)
+        self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
+        self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/armed').read_bytes())
+        (self.fx.root / 'sys/class/block/vdf/ro').unlink()
+
         # 8. Duplicate aurora-trial serial falls back to A
         (dev / 'mapper/root').unlink()
         env_dup = {k: v for k, v in env.items() if k != 'AURORA_VR_TRIAL_DEV'}
