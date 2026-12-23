@@ -15,6 +15,9 @@ case $command in
     args+=(add "$kver")
     [[ -n ${3:-} ]] && args+=(--entry-dir "$3")
     [[ -n ${4:-} ]] && args+=(--image "$4")
+    if [[ ! -f $root/etc/kernel/cmdline && -n ${3:-} && -f $3/cmdline ]]; then
+      args+=(--cmdline-file "$3/cmdline")
+    fi
     for initrd in "${@:5}"; do
       args+=(--initrd "$initrd")
     done

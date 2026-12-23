@@ -63,6 +63,9 @@ CHOSEN_STAGE1_VERSION = ('aurora,aura-stage1-version', 'asahi,m1n1-stage1-versio
 DT_STAGE1_VERSION = tuple(root + '/chosen/' + name for name in CHOSEN_STAGE1_VERSION
                           for root in ('/proc/device-tree', '/sys/firmware/devicetree/base'))
 BOOT_SECURITY = '/sys/firmware/aurora/boot_security'
+PTMON_DT = '/firmware/gl2-ptmon'
+PTMON_SYSFS = '/sys/kernel/apple_gl2_ptmon'
+FTPM_DT = '/aura-gl2-ftpm'
 EFIVARS = '/sys/firmware/efi/efivars'
 EFI_GLOBAL = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
 LOCKDOWN_FILE = '/sys/kernel/security/lockdown'
@@ -1485,6 +1488,31 @@ def stage2_secver(cfg):
     return v
 
 
+def stage2_ptmon_mode(data):
+    """Return the ptmon= or aura-ptmon= setting in Stage 2's appended payload lines, if any."""
+    t = read_trailer(data)
+    body = data[:t[0]] if t is not None else data
+    tail = payload_region(body)
+    if tail.startswith((SIG_TAG, b'm1n1_sig')) and len(tail) > 12:
+        size = struct.unpack_from('<I', tail, 8)[0]
+        if size <= len(tail):
+            tail = tail[size:]
+    members = gzip_members(tail)
+    config = tail[members[-1][1]:] if members else tail
+    mode = None
+    for raw_line in config.splitlines():
+        line = raw_line.split(b'\0', 1)[0].decode('ascii', errors='ignore').strip()
+        if line.startswith('ptmon='):
+            mode = line.split('=', 1)[1].strip()
+        elif line.startswith('chosen.bootargs='):
+            for tok in split_cmdline(line.split('=', 1)[1]):
+                if tok == 'aura-ptmon':
+                    mode = 'full'
+                elif tok.startswith(('aura-ptmon=', 'ptmon=')):
+                    mode = tok.split('=', 1)[1].strip()
+    return mode
+
+
 def stage2_verdict(sysobj, args, path, pub):
     """(verdict, key id, security version) of an image trailer: verified | unsigned | other-key |
     bad-signature | bad-format | missing."""
@@ -1929,8 +1957,12 @@ def cmd_stage2_verify(sysobj, cfg, args):
     for p in [target] + [x for x in (target + '.next',) if os.path.exists(x) and not args.path]:
         v, kid, secver = stage2_verdict(sysobj, args, p, pub)
         with open(p, 'rb') as f:
-            seed = uboot_seed_state(f.read())
-        print(f'{p}: {v}' + (f', key id {kid}, secver {secver}' if kid else '') + f'; U-Boot Secure Boot seed: {seed}')
+            raw_s2 = f.read()
+        seed = uboot_seed_state(raw_s2)
+        ptmon = stage2_ptmon_mode(raw_s2)
+        print(f'{p}: {v}' + (f', key id {kid}, secver {secver}' if kid else '') +
+              f'; U-Boot Secure Boot seed: {seed}' +
+              (f'; ptmon: {ptmon}' if ptmon else ''))
         bad |= v != 'verified'
     return 1 if bad else 0
 
@@ -2534,7 +2566,106 @@ def efivar(sysobj, name):
     return raw[4]
 
 
-def collect_status(sysobj, cfg):
+def _resolve_override_path(sysobj, override, default_rel=None):
+    """Resolve an optional env/arg path override without breaking --root fixtures."""
+    if override:
+        if os.path.exists(override) and not override.startswith(('/proc/', '/sys/', '/dev/')) and override != '/dev':
+            return override
+        return sysobj.arg_path(override)
+    return sysobj.path(default_rel) if default_rel else None
+
+
+def _read_text_stripped(path):
+    try:
+        with open(path, 'r', errors='replace') as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _read_dt_str_from(dt_dir, name):
+    try:
+        with open(os.path.join(dt_dir, name), 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None
+    parts = [p.decode(errors='replace') for p in raw.split(b'\0') if p]
+    return ', '.join(parts) if parts else None
+
+
+def _read_dt_u32_from(dt_dir, name):
+    try:
+        with open(os.path.join(dt_dir, name), 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return None
+    return struct.unpack('>I', raw)[0] if len(raw) == 4 else None
+
+
+def _parse_int_or_str(val):
+    if val is None or val == '':
+        return None
+    return int(val, 0) if re.fullmatch(r'(?:0x[0-9a-fA-F]+|\d+)', val) else val
+
+
+def collect_gl2_status(sysobj, args=None):
+    """Inspect gl2_ptmon (DT + sysfs) and gl2_ftpm (DT + /dev/tpm*) state."""
+    pt_dt_override = getattr(args, 'ptmon_dt', None) or os.environ.get('AURORA_SECBOOT_PTMON_DT')
+    pt_sys_override = getattr(args, 'ptmon_sysfs', None) or os.environ.get('AURORA_SECBOOT_PTMON_SYSFS')
+    ft_dt_override = getattr(args, 'ftpm_dt', None) or os.environ.get('AURORA_SECBOOT_FTPM_DT')
+    tpm_dir_override = getattr(args, 'tpm_dir', None) or os.environ.get('AURORA_SECBOOT_TPM_DIR')
+
+    if pt_dt_override:
+        dt_dir = _resolve_override_path(sysobj, pt_dt_override)
+    else:
+        dt_dir = next((sysobj.path(r + PTMON_DT) for r in DT_ROOTS if os.path.isdir(sysobj.path(r + PTMON_DT))), None)
+    dt_present = bool(dt_dir and os.path.isdir(dt_dir))
+
+    sysfs_dir = _resolve_override_path(sysobj, pt_sys_override, PTMON_SYSFS)
+    sysfs_present = os.path.isdir(sysfs_dir)
+
+    ptmon = {
+        'dt_present': dt_present,
+        'dt_path': dt_dir if dt_present else None,
+        'dt_compatible': _read_dt_str_from(dt_dir, 'compatible') if dt_present else None,
+        'dt_mode': _read_dt_str_from(dt_dir, 'aurora,mode') if dt_present else None,
+        'dt_status': _read_dt_str_from(dt_dir, 'status') if dt_present else None,
+        'granule_size': _read_dt_u32_from(dt_dir, 'aurora,granule-size') if dt_present else None,
+        'max_cpus': _read_dt_u32_from(dt_dir, 'aurora,max-cpus') if dt_present else None,
+        'sysfs_present': sysfs_present,
+        'sysfs_path': sysfs_dir,
+        'mode': _read_text_stripped(os.path.join(sysfs_dir, 'mode')) if sysfs_present else None,
+        'armed_cpus': _parse_int_or_str(_read_text_stripped(os.path.join(sysfs_dir, 'armed_cpus'))) if sysfs_present else None,
+        'total_cpus': _parse_int_or_str(_read_text_stripped(os.path.join(sysfs_dir, 'total_cpus'))) if sysfs_present else None,
+        'mon_errs': _parse_int_or_str(_read_text_stripped(os.path.join(sysfs_dir, 'mon_errs'))) if sysfs_present else None,
+    }
+
+    if ft_dt_override:
+        ft_dt_dir = _resolve_override_path(sysobj, ft_dt_override)
+    else:
+        ft_dt_dir = next((sysobj.path(r + FTPM_DT) for r in DT_ROOTS if os.path.isdir(sysobj.path(r + FTPM_DT))), None)
+    ft_dt_present = bool(ft_dt_dir and os.path.isdir(ft_dt_dir))
+
+    tpm_dir = _resolve_override_path(sysobj, tpm_dir_override, '/dev')
+    tpm0_path = os.path.join(tpm_dir, 'tpm0')
+    tpmrm0_path = os.path.join(tpm_dir, 'tpmrm0')
+    tpm0 = os.path.exists(tpm0_path)
+    tpmrm0 = os.path.exists(tpmrm0_path)
+
+    ftpm = {
+        'dt_present': ft_dt_present,
+        'dt_path': ft_dt_dir if ft_dt_present else None,
+        'dt_compatible': _read_dt_str_from(ft_dt_dir, 'compatible') if ft_dt_present else None,
+        'tpm0': tpm0,
+        'tpmrm0': tpmrm0,
+        'tpm0_path': tpm0_path,
+        'tpmrm0_path': tpmrm0_path,
+        'active': tpm0 or tpmrm0,
+    }
+    return ptmon, ftpm
+
+
+def collect_status(sysobj, cfg, args=None):
     kd = sysobj.key_dir(cfg)
     keys = {f: os.path.exists(os.path.join(kd, f)) for f in
             ('PK.key', 'PK.crt', 'KEK.key', 'KEK.crt', 'db.key', 'db.crt', 'stage2.key', 'stage2.pub')}
@@ -2591,7 +2722,11 @@ def collect_status(sysobj, cfg):
         st['stage2'] = {'path': target, 'verdict': v, 'key_id': kid, 'security_version': secver}
         try:
             with open(target, 'rb') as f:
-                st['stage2']['uboot_seed'] = uboot_seed_state(f.read())
+                raw_s2 = f.read()
+            st['stage2']['uboot_seed'] = uboot_seed_state(raw_s2)
+            ptmon = stage2_ptmon_mode(raw_s2)
+            if ptmon is not None:
+                st['stage2']['ptmon'] = ptmon
         except OSError:
             st['stage2']['uboot_seed'] = None
     except Refusal:
@@ -2605,6 +2740,7 @@ def collect_status(sysobj, cfg):
         'path': pol['path'],
         'enforce': pol['values'].get('ENFORCE', 'off'),
     }
+    st['gl2_ptmon'], st['gl2_ftpm'] = collect_gl2_status(sysobj, args)
     st['first_gap'] = first_gap(st)
     return st
 
@@ -2624,11 +2760,14 @@ def first_gap(st):
         return 'EFI/BOOT/BOOTAA64.EFI is not a UKI signed with this machine\'s db key'
     if st['lockdown'] in (None, 'none'):
         return 'kernel lockdown is off'
+    pt = st.get('gl2_ptmon') or {}
+    if pt.get('sysfs_present') and isinstance(pt.get('mon_errs'), int) and pt['mon_errs'] > 0:
+        return f'GL2 PTMon reported {pt["mon_errs"]} monitor error(s)'
     return 'none'
 
 
 def cmd_status(sysobj, cfg, args):
-    st = collect_status(sysobj, cfg)
+    st = collect_status(sysobj, cfg, args)
     if args.json:
         print(json.dumps(st, indent=2, sort_keys=True))
         return 0
@@ -2674,6 +2813,29 @@ def cmd_status(sysobj, cfg, args):
         print(f'UKI {u["path"]}: {u["verdict"]}')
     if not st['ukis']:
         print('UKIs: none')
+    pt = st['gl2_ptmon']
+    if not pt['dt_present'] and not pt['sysfs_present']:
+        print('GL2 PTMon: absent')
+    else:
+        parts = []
+        if pt['mode'] is not None:
+            parts.append(f'mode={pt["mode"]}')
+        if pt['dt_present'] and pt['dt_mode'] is not None:
+            parts.append(f'dt_mode={pt["dt_mode"]}')
+        if pt['armed_cpus'] is not None or pt['total_cpus'] is not None:
+            parts.append(f'armed_cpus={pt["armed_cpus"]}/{pt["total_cpus"]}')
+        if pt['mon_errs'] is not None:
+            parts.append(f'mon_errs={pt["mon_errs"]}')
+        if not pt['sysfs_present']:
+            parts.append('sysfs=absent')
+        print('GL2 PTMon: ' + (', '.join(parts) if parts else 'present'))
+    ft = st['gl2_ftpm']
+    if not ft['dt_present'] and not ft['tpm0'] and not ft['tpmrm0']:
+        print('GL2 fTPM: absent')
+    else:
+        print(f'GL2 fTPM: tpm0={"present" if ft["tpm0"] else "absent"}, '
+              f'tpmrm0={"present" if ft["tpmrm0"] else "absent"}' +
+              (f', dt={ft["dt_compatible"]}' if ft['dt_compatible'] else ''))
     print(f'first gap: {st["first_gap"]}')
     return 0
 
@@ -2700,8 +2862,18 @@ def cmd_hook(sysobj, cfg, args):
         found = next((p for p in (staged, entry) if p and os.path.exists(p)), None) or \
             find_first(sysobj, (f'/boot/initramfs-{args.kver}.img',))
         initrds = [found] if found else None
+    cmdline_file = getattr(args, 'cmdline_file', None)
+    if cmdline_file is None and sysobj.read('/etc/kernel/cmdline') is None:
+        staging = os.environ.get('KERNEL_INSTALL_STAGING_AREA')
+        conf_root = os.environ.get('KERNEL_INSTALL_CONF_ROOT')
+        candidates = (
+            os.path.join(staging, 'cmdline') if staging else None,
+            os.path.join(conf_root, 'cmdline') if conf_root else None,
+            os.path.join(args.entry_dir, 'cmdline') if args.entry_dir else None,
+        )
+        cmdline_file = next((p for p in candidates if p and os.path.exists(p)), None)
     build = argparse.Namespace(kver=args.kver, image=args.image if args.image and os.path.exists(args.image)
-                               else None, initrd=initrds, cmdline_file=None, lab=False, output=None,
+                               else None, initrd=initrds, cmdline_file=cmdline_file, lab=False, output=None,
                                no_sign=False, init=None, stub=None)
     try:
         cmd_uki_build(sysobj, cfg, build)
@@ -2732,6 +2904,10 @@ def parser():
     sub = ap.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('status', help='show the secure boot state and the first gap')
     s.add_argument('--json', action='store_true')
+    s.add_argument('--ptmon-dt', metavar='DIR', help=f'gl2-ptmon DT directory (default $AURORA_SECBOOT_PTMON_DT, else {PTMON_DT})')
+    s.add_argument('--ptmon-sysfs', metavar='DIR', help=f'gl2_ptmon sysfs directory (default $AURORA_SECBOOT_PTMON_SYSFS, else {PTMON_SYSFS})')
+    s.add_argument('--ftpm-dt', metavar='DIR', help=f'aura-gl2-ftpm DT directory (default $AURORA_SECBOOT_FTPM_DT, else {FTPM_DT})')
+    s.add_argument('--tpm-dir', metavar='DIR', help='TPM device directory containing tpm0/tpmrm0 (default $AURORA_SECBOOT_TPM_DIR, else /dev)')
     s.set_defaults(func=cmd_status)
     k = sub.add_parser('keys', help='owner keys').add_subparsers(dest='keys_cmd', required=True)
     s = k.add_parser('create', help='make the owner PK, KEK, db and Stage 2 keys')
@@ -2817,6 +2993,7 @@ def parser():
     s.add_argument('kver')
     s.add_argument('--entry-dir')
     s.add_argument('--image')
+    s.add_argument('--cmdline-file')
     s.add_argument('--initrd', action='append', default=[])
     s.set_defaults(func=cmd_hook)
     return ap

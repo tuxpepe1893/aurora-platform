@@ -2855,5 +2855,226 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(os.access(Path(tmp) / 'usr/bin/aurora-secboot', os.X_OK))
 
 
+class Gl2PtmonAndFtpmTests(TempCase):
+    """Status inspection of gl2_ptmon / gl2_ftpm and preservation of GL2_PTMON=1 / aura-ptmon=full."""
+
+    def setup_boot_chain(self, fx):
+        fx.run('keys', 'create')
+        fx.run('uki', 'build', KVER)
+        fx.run('enable')
+        bs = fx.root / 'sys/firmware/aurora/boot_security'
+        bs.mkdir(parents=True, exist_ok=True)
+        (bs / 'state').write_text('verified\n')
+        (bs / 'advisory').write_text('0\n')
+        efivars = fx.root / 'sys/firmware/efi/efivars'
+        efivars.mkdir(parents=True, exist_ok=True)
+        (efivars / f'SecureBoot-{sb.EFI_GLOBAL}').write_bytes(b'\x06\0\0\0\x01')
+        (fx.root / 'sys/kernel/security').mkdir(parents=True, exist_ok=True)
+        (fx.root / 'sys/kernel/security/lockdown').write_text('none [integrity] confidentiality\n')
+
+    def write_gl2_state(self, dt_dir, sysfs_dir, ft_dt_dir, tpm_dir, *,
+                        mode='full', dt_mode='full', armed='8', total='8', mon_errs='0',
+                        tpm0=True, tpmrm0=True):
+        if dt_dir is not None:
+            dt_dir.mkdir(parents=True, exist_ok=True)
+            (dt_dir / 'compatible').write_bytes(b'aurora,gl2-ptmon-v2\0')
+            (dt_dir / 'aurora,mode').write_bytes(dt_mode.encode() + b'\0')
+            (dt_dir / 'status').write_bytes(b'okay\0')
+            (dt_dir / 'aurora,granule-size').write_bytes(struct.pack('>I', 0x4000))
+            (dt_dir / 'aurora,max-cpus').write_bytes(struct.pack('>I', 32))
+        if sysfs_dir is not None:
+            sysfs_dir.mkdir(parents=True, exist_ok=True)
+            (sysfs_dir / 'mode').write_text(mode + '\n')
+            (sysfs_dir / 'armed_cpus').write_text(armed + '\n')
+            (sysfs_dir / 'total_cpus').write_text(total + '\n')
+            (sysfs_dir / 'mon_errs').write_text(mon_errs + '\n')
+        if ft_dt_dir is not None:
+            ft_dt_dir.mkdir(parents=True, exist_ok=True)
+            (ft_dt_dir / 'compatible').write_bytes(b'aurora,gl2-ftpm-v2\0')
+        if tpm_dir is not None:
+            tpm_dir.mkdir(parents=True, exist_ok=True)
+            if tpm0:
+                (tpm_dir / 'tpm0').write_bytes(b'')
+            if tpmrm0:
+                (tpm_dir / 'tpmrm0').write_bytes(b'')
+
+    def test_status_reports_gl2_ptmon_and_gl2_ftpm_absent_and_active(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        self.setup_boot_chain(fx)
+        absent_st = json.loads(fx.run('status', '--json').stdout)
+        self.assertFalse(absent_st['gl2_ptmon']['dt_present'])
+        self.assertFalse(absent_st['gl2_ptmon']['sysfs_present'])
+        self.assertFalse(absent_st['gl2_ftpm']['tpm0'])
+        self.assertFalse(absent_st['gl2_ftpm']['tpmrm0'])
+        self.assertFalse(absent_st['gl2_ftpm']['active'])
+        absent_txt = fx.run('status').stdout
+        self.assertIn('GL2 PTMon: absent', absent_txt)
+        self.assertIn('GL2 fTPM: absent', absent_txt)
+        self.assertEqual(absent_st['first_gap'], 'none')
+
+        self.write_gl2_state(
+            fx.root / 'proc/device-tree/firmware/gl2-ptmon',
+            fx.root / 'sys/kernel/apple_gl2_ptmon',
+            fx.root / 'proc/device-tree/aura-gl2-ftpm',
+            fx.root / 'dev',
+        )
+        st = json.loads(fx.run('status', '--json').stdout)
+        pt = st['gl2_ptmon']
+        self.assertTrue(pt['dt_present'])
+        self.assertEqual(pt['dt_compatible'], 'aurora,gl2-ptmon-v2')
+        self.assertEqual(pt['dt_mode'], 'full')
+        self.assertEqual(pt['granule_size'], 0x4000)
+        self.assertEqual(pt['max_cpus'], 32)
+        self.assertTrue(pt['sysfs_present'])
+        self.assertEqual(pt['mode'], 'full')
+        self.assertEqual(pt['armed_cpus'], 8)
+        self.assertEqual(pt['total_cpus'], 8)
+        self.assertEqual(pt['mon_errs'], 0)
+        ft = st['gl2_ftpm']
+        self.assertTrue(ft['dt_present'])
+        self.assertEqual(ft['dt_compatible'], 'aurora,gl2-ftpm-v2')
+        self.assertTrue(ft['tpm0'])
+        self.assertTrue(ft['tpmrm0'])
+        self.assertTrue(ft['active'])
+        self.assertEqual(st['first_gap'], 'none')
+        txt = fx.run('status').stdout
+        self.assertIn('GL2 PTMon: mode=full, dt_mode=full, armed_cpus=8/8, mon_errs=0', txt)
+        self.assertIn('GL2 fTPM: tpm0=present, tpmrm0=present, dt=aurora,gl2-ftpm-v2', txt)
+
+        # Monitor errors surface in first_gap.
+        (fx.root / 'sys/kernel/apple_gl2_ptmon/mon_errs').write_text('2\n')
+        err_st = json.loads(fx.run('status', '--json').stdout)
+        self.assertEqual(err_st['gl2_ptmon']['mon_errs'], 2)
+        self.assertIn('2 monitor error', err_st['first_gap'])
+
+    def test_status_gl2_paths_configurable_via_env_and_args(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        self.setup_boot_chain(fx)
+        ext = Path(self.tmp) / 'external-gl2'
+        self.write_gl2_state(
+            ext / 'dt-ptmon', ext / 'sys-ptmon', ext / 'dt-ftpm', ext / 'tpm-devs',
+            mode='regs', dt_mode='regs', armed='4', total='8', mon_errs='0', tpm0=True, tpmrm0=False,
+        )
+        # Via CLI flags
+        r = fx.run('status', '--json',
+                   '--ptmon-dt', str(ext / 'dt-ptmon'),
+                   '--ptmon-sysfs', str(ext / 'sys-ptmon'),
+                   '--ftpm-dt', str(ext / 'dt-ftpm'),
+                   '--tpm-dir', str(ext / 'tpm-devs'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = json.loads(r.stdout)
+        self.assertEqual(st['gl2_ptmon']['mode'], 'regs')
+        self.assertEqual(st['gl2_ptmon']['armed_cpus'], 4)
+        self.assertEqual(st['gl2_ptmon']['total_cpus'], 8)
+        self.assertTrue(st['gl2_ftpm']['tpm0'])
+        self.assertFalse(st['gl2_ftpm']['tpmrm0'])
+
+        # Via environment variables
+        env = {
+            **fx.env,
+            'AURORA_SECBOOT_PTMON_DT': str(ext / 'dt-ptmon'),
+            'AURORA_SECBOOT_PTMON_SYSFS': str(ext / 'sys-ptmon'),
+            'AURORA_SECBOOT_FTPM_DT': str(ext / 'dt-ftpm'),
+            'AURORA_SECBOOT_TPM_DIR': str(ext / 'tpm-devs'),
+        }
+        r_env = subprocess.run([sys.executable, str(CLI), '--root', str(fx.root), 'status', '--json'],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+        st_env = json.loads(r_env.stdout)
+        self.assertEqual(st_env['gl2_ptmon']['mode'], 'regs')
+        self.assertTrue(st_env['gl2_ftpm']['tpm0'])
+        self.assertFalse(st_env['gl2_ftpm']['tpmrm0'])
+
+    def test_cmdline_and_kernel_install_preserve_aura_ptmon_full(self):
+        fx = Fixture(tempfile.mkdtemp(dir=self.tmp))
+        fx.run('keys', 'create')
+        (fx.root / 'etc/kernel/cmdline').write_text('root=UUID=x ro aura-ptmon=full quiet\n')
+        r = fx.run('cmdline')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('aura-ptmon=full', r.stdout.split())
+
+        # kernel-install with /etc/kernel/cmdline
+        env = {**fx.env, 'AURORA_SECBOOT_ROOT': str(fx.root), 'AURORA_SECBOOT_CLI': str(CLI)}
+        entry = fx.root / 'boot' / MID / KVER
+        entry.mkdir(parents=True, exist_ok=True)
+        r_inst = subprocess.run(
+            ['bash', str(ROOT / 'secboot/92-aurora-secboot.install'), 'add', KVER,
+             str(entry), str(fx.root / f'usr/lib/modules/{KVER}/vmlinuz')],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+        args = fx.calls('ukify')[-1]
+        self.assertIn('aura-ptmon=full', args[args.index('--cmdline') + 1].split())
+
+        # kernel-install fallback to ENTRY_DIR/cmdline when /etc/kernel/cmdline is absent
+        (fx.root / 'etc/kernel/cmdline').unlink()
+        (entry / 'cmdline').write_text('root=UUID=x ro aura-ptmon=full ptmon=full\n')
+        r_entry = subprocess.run(
+            ['bash', str(ROOT / 'secboot/92-aurora-secboot.install'), 'add', KVER,
+             str(entry), str(fx.root / f'usr/lib/modules/{KVER}/vmlinuz')],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        self.assertEqual(r_entry.returncode, 0, r_entry.stderr)
+        args2 = fx.calls('ukify')[-1]
+        tokens = args2[args2.index('--cmdline') + 1].split()
+        self.assertIn('aura-ptmon=full', tokens)
+        self.assertIn('ptmon=full', tokens)
+
+    @unittest.skipUnless(HAVE_PAYLOAD_TOOLS, 'needs aura tools with enforced payload signatures')
+    def test_stage2_preserves_gl2_ptmon_owner_template_and_aura_ptmon_full(self):
+        fx = Stage1Tests.ready(self, chip='t8132', board='j715')
+        self.setup_boot_chain(fx)
+        # Construct an AURORA-S2-ENF01 owner template carrying a non-vital gl2_ptmon blob
+        # inside the aura head and ptmon=full + chosen.bootargs=... aura-ptmon=full in payloads.
+        head_size = 0x30000
+        head = bytearray(head_size)
+        head[0x808:0x810] = b'AURALOAD'
+        struct.pack_into('<IIQ', head, 0x810, 1, 1, head_size)
+        head[0x9000:0x9008] = b'AURSIGT1'
+        head[0x9100:0x9117] = b'aurora,boot-security-v1'
+        head[0x9200:0x9220] = b'chosen.aurora,measure-%d=%s;%s;\0'
+        marker = sb.S2_ENFORCE_MAGIC + sb.ed25519_public(SEED) + struct.pack('<I', 1)
+        head[0x9400:0x9400 + len(marker)] = marker
+        head[0x12000:0x12020] = b'GL2_PTMON_NONVITAL_BLOB_V2\0\0\0\0\0\0'
+        head[-8:] = b'STACKBOT'
+        ptmon_lines = b'ptmon=full\nchosen.bootargs=root=UUID=x aura-ptmon=full ro\n'
+        template = bytes(head) + struct.pack('>II', 0xd00dfeed, 64) + bytes(56) + \
+            gzip.compress(uboot_image(), mtime=0) + ptmon_lines
+
+        boot = fx.esp / sb.STAGE2_CONFINED
+        boot.write_bytes(template)
+        r = fx.run('stage2', 'sign')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        signed = boot.read_bytes()
+
+        # Verify AURORA-S2-ENF01 descriptor, non-vital ptmon blob, and ptmon=full / aura-ptmon=full are preserved.
+        self.assertIn(marker, signed[:head_size])
+        self.assertIn(b'GL2_PTMON_NONVITAL_BLOB_V2', signed[:head_size])
+        self.assertIn(b'ptmon=full\n', signed)
+        self.assertIn(b'aura-ptmon=full', signed)
+        self.assertEqual(sb.stage2_ptmon_mode(signed), 'full')
+
+        vr = fx.run('stage2', 'verify', '--require-payloads')
+        self.assertEqual(vr.returncode, 0, vr.stdout + vr.stderr)
+        self.assertIn('verified, key id', vr.stdout)
+        self.assertIn('ptmon: full', vr.stdout)
+
+        st = json.loads(fx.run('status', '--json').stdout)
+        self.assertEqual(st['stage2']['ptmon'], 'full')
+
+        # Hook must produce identical bytes and preserve ptmon=full.
+        src, dst = fx.root / 'in-ptmon.bin', fx.root / 'out-ptmon.bin'
+        src.write_bytes(template)
+        hr = fx.run('stage2', 'hook', '/in-ptmon.bin', '/out-ptmon.bin')
+        self.assertEqual(hr.returncode, 0, hr.stderr)
+        self.assertEqual(dst.read_bytes(), signed)
+
+        # Tampering with ptmon=full inside the signed payloads must fail verification.
+        tampered = signed.replace(b'ptmon=full\n', b'ptmon=off \n', 1)
+        boot.write_bytes(tampered)
+        bad_v = fx.run('stage2', 'verify', '--require-payloads')
+        self.assertEqual(bad_v.returncode, 1)
+
+
 if __name__ == '__main__':
     unittest.main()
