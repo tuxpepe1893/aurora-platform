@@ -26,6 +26,7 @@ RUN_DIR = '/run/aurora-verified-root'
 TRIAL_DEV_DEFAULT = '/dev/disk/by-partlabel/aurora-trial'
 TRIAL_RECORD_SIZE = 4096
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
+KVER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+._-]*$')
 HASH_RE = re.compile(r'^[0-9a-f]{64}$')
 GPT_ROOT_ARM64 = 'B921B045-1DF0-41C3-AF44-4C6F280D3FAE'
 GPT_VERITY_ARM64 = 'DF3300CE-D69F-4C92-978C-9BFB0F38D820'
@@ -334,6 +335,8 @@ def cmd_verify(sysobj, args):
 
 
 def cmd_stage(sysobj, args):
+    if not KVER_RE.fullmatch(args.kver):
+        raise Refusal(f'invalid kernel version: {args.kver!r}.')
     candidate = validate_slot(args.candidate)
     fallback = validate_slot(args.fallback or ('A' if candidate == 'B' else 'B'))
     if candidate == fallback:
@@ -475,9 +478,18 @@ def check_runtime_health(sysobj, require_auth_state=False):
         raise Refusal(f'persistent mapping is not LUKS2 ({state_uuid_hdr}).')
 
     mountinfo = sysobj.read('/proc/self/mountinfo', '')
-    root_ok = any(re.match(rf'^\d+ \d+ {re.escape(root_dev)} / / ro[, ]', line) for line in mountinfo.splitlines())
-    var_ok = any(re.match(rf'^\d+ \d+ {re.escape(state_dev)} / /var rw,([^ ]*,)?nosuid,([^ ]*,)?nodev', line)
-                 for line in mountinfo.splitlines())
+    root_ok = False
+    var_ok = False
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        opts = set(fields[5].split(','))
+        if fields[2] == root_dev and fields[3] == '/' and fields[4] == '/' and 'ro' in opts:
+            root_ok = True
+        if (fields[2] == state_dev and fields[3] == '/' and fields[4] == '/var'
+                and {'rw', 'nosuid', 'nodev'}.issubset(opts)):
+            var_ok = True
     if not root_ok:
         raise Refusal('/ is not mounted read-only from the verified dm-verity root.')
     if not var_ok:

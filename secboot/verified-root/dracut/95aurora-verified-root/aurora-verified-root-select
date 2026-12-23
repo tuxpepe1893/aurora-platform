@@ -9,6 +9,7 @@ ETC_DIR=${AURORA_VR_ETC:-/etc/aurora/verified-root}
 RUN_DIR=${AURORA_VR_RUN:-/run/aurora-verified-root}
 DEV_TRIAL=${AURORA_VR_TRIAL_DEV:-/dev/disk/by-partlabel/aurora-trial}
 SYS_BLOCK=${AURORA_VR_SYS:-/sys}/block
+SYS_CLASS_BLOCK=${AURORA_VR_SYS:-/sys}/class/block
 
 select_slot() {
     local candidate=B fallback=A
@@ -28,27 +29,44 @@ select_slot() {
     printf '%s\n' "$fallback" >"$RUN_DIR/fallback-slot"
     printf '%s\n' "$candidate" >"$RUN_DIR/candidate-slot"
 
-    local dev_path=""
+    local dev_path="" count=0
     if [[ -n ${AURORA_VR_TRIAL_DEV:-} && -e $AURORA_VR_TRIAL_DEV ]]; then
         dev_path=$AURORA_VR_TRIAL_DEV
+        count=1
     elif [[ -e $DEV_TRIAL ]]; then
         dev_path=$(readlink -f "$DEV_TRIAL")
+        count=1
     else
         local node
         for node in "$SYS_BLOCK"/vd* "$SYS_BLOCK"/nvme*; do
             [[ -r $node/serial && $(< "$node/serial") == aurora-trial ]] || continue
             dev_path=${AURORA_VR_DEV:-/dev}/${node##*/}
-            break
+            count=$((count + 1))
         done
     fi
 
-    if [[ -z $dev_path || ! -e $dev_path ]]; then
-        echo "TRIAL fallback (no trial device)"
+    if [[ $count -ne 1 || -z $dev_path || ! -e $dev_path ]]; then
+        if [[ $count -gt 1 ]]; then
+            echo "TRIAL fallback (duplicate trial device)"
+        else
+            echo "TRIAL fallback (no trial device)"
+        fi
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
         return 1
     fi
 
     local base=${dev_path##*/}
+    local size_path=""
+    if [[ -r $SYS_CLASS_BLOCK/$base/size ]]; then
+        size_path="$SYS_CLASS_BLOCK/$base/size"
+    elif [[ -r $SYS_BLOCK/$base/size ]]; then
+        size_path="$SYS_BLOCK/$base/size"
+    fi
+    if [[ -n $size_path && $(< "$size_path") != 8 ]]; then
+        echo "TRIAL fallback (trial device size != 4096 bytes)"
+        printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"
+        return 1
+    fi
     if [[ -r $SYS_BLOCK/$base/ro && $(< "$SYS_BLOCK/$base/ro") != 0 ]]; then
         echo "TRIAL fallback (trial device read-only)"
         printf '%s\n' "$fallback" >"$RUN_DIR/selected-slot"

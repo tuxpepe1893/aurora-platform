@@ -31,8 +31,12 @@ verify_authenticated_snapshot() {
     [[ -b $ram_dev || ( ${AURORA_VR_ALLOW_REGULAR:-0} == 1 && -e $ram_dev ) ]]
     # Redirect preflight writes to scratch RAM so dm-integrity journal is never mutated on disk.
     dmsetup create state-scan --table "0 $sectors snapshot $state_dev $ram_dev N 8"
-    cryptsetup open --readonly --type luks2 "${key_arg[@]}" "$DEV_DIR/mapper/state-scan" persistent
     local rc=0
+    if ! cryptsetup open --readonly --type luks2 "${key_arg[@]}" "$DEV_DIR/mapper/state-scan" persistent; then
+        dmsetup remove --retry state-scan || true
+        printf 'STATE refused %s state-unlock\n' "$slot" >&2
+        return 1
+    fi
     if ! require_authenticated_profile; then
         rc=1
         printf 'STATE refused %s state-profile\n' "$slot" >&2
@@ -41,6 +45,7 @@ verify_authenticated_snapshot() {
         printf 'STATE refused %s state-integrity\n' "$slot" >&2
     fi
     cryptsetup close persistent || true
+    dmsetup status state-scan | grep -Eq "^0 $sectors snapshot [0-9]+/[0-9]+ " || rc=1
     dmsetup remove --retry state-scan || true
     [[ $rc == 0 ]]
 }
@@ -84,7 +89,7 @@ case "${1:-}" in
         else
             # Interactive/systemd-cryptsetup path: validate UUID and let systemd-cryptsetup unlock.
             if [[ $auth_required == yes && -x /usr/lib/systemd/systemd-cryptsetup ]]; then
-                /usr/lib/systemd/systemd-cryptsetup attach persistent "$real_dev" none luks,discard
+                /usr/lib/systemd/systemd-cryptsetup attach persistent "$real_dev" none luks
             else
                 cryptsetup open --type luks2 "$real_dev" persistent
             fi
@@ -104,7 +109,9 @@ case "${1:-}" in
             [[ $(< "$RUN_DIR/authenticated-state") == "$slot" ]]
         fi
         dev=$(< "$dm_dir/dev")
-        grep -Eq "^[0-9]+ [0-9]+ $dev / $SYSROOT/var rw,([^ ]*,)?nosuid,([^ ]*,)?nodev" "$PROC_DIR/self/mountinfo"
+        mount_opts=$(awk -v dev="$dev" -v mp="$SYSROOT/var" '$3 == dev && $4 == "/" && $5 == mp { print $6; exit }' "$PROC_DIR/self/mountinfo")
+        [[ -n $mount_opts ]]
+        [[ ,$mount_opts, == *,rw,* && ,$mount_opts, == *,nosuid,* && ,$mount_opts, == *,nodev,* ]]
         [[ -L $SYSROOT/home && $(readlink "$SYSROOT/home") == var/home && -d $SYSROOT/var/home ]]
         printf '%s\n' "$slot" >"$RUN_DIR/checked-state"
         printf 'STATE mounted %s luks2\n' "$slot"

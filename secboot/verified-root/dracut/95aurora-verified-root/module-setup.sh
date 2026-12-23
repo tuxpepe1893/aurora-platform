@@ -17,7 +17,7 @@ install() {
     local etc=${AURORA_VERIFIED_ROOT_ETC:-/etc/aurora/verified-root}
     local binary path
 
-    for binary in bash veritysetup dmsetup cryptsetup blkid cmp dd od grep readlink cat mkdir rm sync systemctl mountpoint; do
+    for binary in bash awk veritysetup dmsetup cryptsetup blkid cmp dd od grep readlink cat mkdir rm sync systemctl mountpoint; do
         if path=$(command -v "$binary"); then
             inst_binary "$path" || return 1
         else
@@ -38,8 +38,9 @@ install() {
 
     # Embed the signed policy and slot expectations inside the initramfs.
     local rel
-    for rel in policy.json expected-root expected-A expected-B expected-kernel state.uuid \
-               require-authenticated-state trial/armed trial/spent trial/good; do
+    for rel in policy.json expected-root expected-A expected-B candidate-slot fallback-slot \
+               expected-kernel state.uuid require-authenticated-state \
+               trial/armed trial/spent trial/good; do
         if [[ -f $dracutsysrootdir$etc/$rel && ! -L $dracutsysrootdir$etc/$rel ]]; then
             inst_simple "$etc/$rel" "/etc/aurora/verified-root/$rel"
         fi

@@ -100,12 +100,21 @@ sudo aurora-verified-root seal /path/to/rootfs-B.img --slot B \
     --state-uuid "$(cryptsetup luksUUID /dev/nvme0n1pX)"
 
 sudo aurora-verified-root stage --candidate B --fallback A \
+    --kver "$(uname -r)" --no-uki --no-arm
+
+sudo dracut -f --add aurora-verified-root "/boot/initramfs-$(uname -r).img" "$(uname -r)"
+
+sudo aurora-verified-root stage --candidate B --fallback A \
     --kver "$(uname -r)" \
+    --initrd "/boot/initramfs-$(uname -r).img" \
     --trial-dev /dev/disk/by-partlabel/aurora-trial
 ```
 
 `stage` writes the signed-policy bundle (`/etc/aurora/verified-root/`), builds and signs the UKI via
 `aurora-secboot uki build`, verifies the UKI, and writes the `armed` trial record to `--trial-dev`.
+Rebuild the initramfs after writing the policy bundle so the `95aurora-verified-root` dracut module
+embeds the latest `policy.json`, `expected-*`, `candidate-slot`, `fallback-slot`, and trial templates
+inside the signed UKI.
 
 ### 4. Boot, confirm, or roll back
 

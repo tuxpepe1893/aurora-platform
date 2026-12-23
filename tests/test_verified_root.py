@@ -115,6 +115,9 @@ if args[:2] == ['create', 'state-scan']:
         os.makedirs(mapper, exist_ok=True)
         open(mapper + '/state-scan', 'wb').write(b'')
     sys.exit(0)
+if args[:2] == ['status', 'state-scan']:
+    print('0 524288 snapshot 0/65536 0')
+    sys.exit(0)
 if args[:2] == ['remove', '--retry']:
     sys.exit(0)
 sys.exit(0)
@@ -325,6 +328,16 @@ class VerifiedRootCliTests(unittest.TestCase):
         self.assertEqual(fx.run('commit', '--trial-dev', str(trial_dev)).returncode, 1)
         self.setup_runtime_health(fx, root_ro='1', mount_opts='rw')
         self.assertEqual(fx.run('commit', '--trial-dev', str(trial_dev)).returncode, 1)
+        self.assertEqual(fx.run('stage', '--candidate', 'B', '--kver', '../bad', '--no-uki').returncode, 1)
+
+        # Commit accepts rw,nodev,nosuid option order
+        self.setup_runtime_health(fx, root_ro='1', mount_opts='rw,nodev,nosuid')
+        etc = fx.root / 'etc/aurora/verified-root'
+        (etc / 'trial').mkdir(parents=True, exist_ok=True)
+        (etc / 'trial/spent').write_bytes(b's' * 4096)
+        (etc / 'trial/good').write_bytes(b'g' * 4096)
+        trial_dev.write_bytes(b's' * 4096)
+        self.assertEqual(fx.run('commit', '--trial-dev', str(trial_dev), '--dry-run').returncode, 0)
 
 
 class DracutModuleAndHooksTests(unittest.TestCase):
@@ -394,6 +407,8 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         (sysd / 'block/vdf').mkdir(parents=True, exist_ok=True)
         (sysd / 'block/vdf/serial').write_text('aurora-trial\n')
         (sysd / 'block/vdf/ro').write_text('0\n')
+        (sysd / 'class/block/vdf').mkdir(parents=True, exist_ok=True)
+        (sysd / 'class/block/vdf/size').write_text('8\n')
 
         state_blk = dev / 'vdc'
         state_blk.write_bytes(b'LUKS2-STATE')
@@ -450,6 +465,8 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             (etc / 'policy.json').write_text('{}\n')
             (etc / 'expected-A').write_text('A\n')
             (etc / 'expected-B').write_text('B\n')
+            (etc / 'candidate-slot').write_text('A\n')
+            (etc / 'fallback-slot').write_text('B\n')
             (etc / 'state.uuid').write_text(STATE_UUID + '\n')
             for st in ('armed', 'spent', 'good'):
                 (etc / 'trial' / st).write_bytes(b'0' * 4096)
@@ -481,6 +498,8 @@ class DracutModuleAndHooksTests(unittest.TestCase):
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-verity"}|/usr/libexec/aurora/aurora-verified-root-verity', lines)
             self.assertIn(f'script|{DRACUT_MOD / "aurora-verified-root-state"}|/usr/libexec/aurora/aurora-verified-root-state', lines)
             self.assertIn('simple|/etc/aurora/verified-root/policy.json|/etc/aurora/verified-root/policy.json', lines)
+            self.assertIn('simple|/etc/aurora/verified-root/candidate-slot|/etc/aurora/verified-root/candidate-slot', lines)
+            self.assertIn('simple|/etc/aurora/verified-root/fallback-slot|/etc/aurora/verified-root/fallback-slot', lines)
             self.assertIn('simple|/etc/aurora/verified-root/state.uuid|/etc/aurora/verified-root/state.uuid', lines)
             self.assertIn(f'simple|{DRACUT_MOD / "aurora-precheck.conf"}|/usr/lib/systemd/system/systemd-veritysetup@root.service.d/aurora-precheck.conf', lines)
             self.assertIn(f'simple|{DRACUT_MOD / "aurora-verified-root-select.service"}|/usr/lib/systemd/system/aurora-verified-root-select.service', lines)
@@ -546,6 +565,28 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         self.assertEqual(r_op.returncode, 5)
         self.assertNotIn('VERITY direct A', r_op.stdout)
 
+        # 7. Oversized trial device falls back to A without consuming candidate
+        (self.fx.root / 'sys/class/block/vdf/size').write_text('16\n')
+        trial_dev.write_bytes((etc / 'trial/armed').read_bytes())
+        r_sz = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.assertEqual(r_sz.returncode, 0, r_sz.stderr + r_sz.stdout)
+        self.assertIn('trial device size != 4096 bytes', r_sz.stdout)
+        self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
+        self.assertEqual(trial_dev.read_bytes(), (etc / 'trial/armed').read_bytes())
+        (self.fx.root / 'sys/class/block/vdf/size').write_text('8\n')
+
+        # 8. Duplicate aurora-trial serial falls back to A
+        (dev / 'mapper/root').unlink()
+        env_dup = {k: v for k, v in env.items() if k != 'AURORA_VR_TRIAL_DEV'}
+        dup_sys = self.fx.root / 'sys/block/vdg'
+        dup_sys.mkdir(parents=True, exist_ok=True)
+        (dup_sys / 'serial').write_text('aurora-trial\n')
+        (dev / 'vdg').write_bytes((etc / 'trial/armed').read_bytes())
+        r_dup = subprocess.run(['bash', verity_script, 'select'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_dup)
+        self.assertEqual(r_dup.returncode, 0, r_dup.stderr + r_dup.stdout)
+        self.assertIn('duplicate trial device', r_dup.stdout)
+        self.assertEqual((run / 'selected-slot').read_text().strip(), 'A')
+
     def test_state_uuid_and_authenticated_profile_checks(self):
         etc, run, dev, _, _, env = self.setup_dracut_env()
         state_script = str(DRACUT_MOD / 'aurora-verified-root-state')
@@ -575,6 +616,14 @@ class DracutModuleAndHooksTests(unittest.TestCase):
         rm = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_ok)
         self.assertEqual(rm.returncode, 0, rm.stderr)
         self.assertIn('STATE mounted B luks2', rm.stdout)
+
+        # Reversed mount option order (rw,nodev,nosuid) must also pass
+        (self.fx.root / 'proc/self/mountinfo').write_text(
+            f'11 10 253:1 / {self.fx.root / "sysroot"}/var rw,nodev,nosuid,relatime - ext4 /dev/mapper/persistent rw\n'
+        )
+        rm2 = subprocess.run(['bash', state_script, 'mounted'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_ok)
+        self.assertEqual(rm2.returncode, 0, rm2.stderr)
+        self.assertIn('STATE mounted B luks2', rm2.stdout)
 
     def test_commit_unit_and_make_install_verified_root(self):
         unit = (VR_DIR / 'aurora-verified-root-commit.service').read_text()
