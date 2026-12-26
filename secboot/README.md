@@ -200,14 +200,22 @@ of `/etc/aurora/secboot.conf`. When the configuration file is a symlink or not w
 An owner-built enforcing Stage 2 declares its public key and security-version floor in the
 `AURORA-S2-ENF01` descriptor in the aura executable. This descriptor identifies the build.
 The executable itself must come from a trusted build. Stage 1 authenticates it at boot.
-For these builds both signing commands require compatible aura tools, the matching owner key,
-UEFI keys and an installed UKI that the new U-Boot verifies, even during an audit boot.
-After filling the UEFI seed, aura signs the DTBs, U-Boot and configuration as one payload.
-The outer signature covers the executable, the payload record and those same bytes.
-Both records must use the same key and security version. Re-signing validates existing
-records before replacing them and refuses to lower the version. The update hook refuses
-unsigned fallback for this build. An image-only signature on a legacy build still verifies
-without `--require-payloads`.
+
+For a secure ESP Stage 2 with an enforcing owner descriptor (aura#990), the
+updater must request `stage2 hook IN OUT --require-payloads` and then
+`stage2 verify --path OUT --require-payloads`. The input must be a fresh
+composition of the provisioned executable, device trees, U-Boot and options.
+The hook requires a measured Stage 1 audit or enforcing boot with the same
+verified key, a compatible security version and a seed that verifies the
+installed UKI. It fills the U-Boot seed first. Aura's `secboot_sign.py`
+then signs those final payloads and the complete image at the same version.
+The hook checks both signatures before publishing the output.
+
+A marked executable always requires both signatures when verified. Plain
+`stage2 sign` and a hook without the option refuse to sign it. An explicit
+payload request also fails with a legacy executable, missing keys or older
+Aura tools. Existing unmarked images use the ordinary commands. This
+interface does not provision a template, enroll a key or change boot policy.
 
 When the running Stage 1 records an enforcing policy, both `stage2 sign` and `stage2 hook` require
 the signing key ID verified at boot and a U-Boot seed that verifies the installed
