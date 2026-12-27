@@ -97,9 +97,16 @@ struct observation {
 	bool pid1_confirmed;
 	uint64_t request_cookie;
 };
+/* The descriptor can be 30 s while a WD2 inherited from firmware is
+ * programmed for 150 s. Require an independent counter readback and proof
+ * of first-owner history across both device aliases, including the initrd.
+ * An earlier owner cannot be ruled out from current exclusivity alone.
+ */
+enum timer_phase { TIMER_UNKNOWN, OPEN_WINDOW_INTACT, EXCLUSIVE_CLAIM_VERIFIED };
 struct device_snapshot {
 	uint64_t generation, owner;
-	uint32_t timeout;
+	uint32_t timeout, counter_hz, wd2_bark_ticks;
+	enum timer_phase timer;
 	bool adopted, apple_route, exclusive, opened_before, running;
 };
 

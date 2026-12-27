@@ -61,6 +61,7 @@ static bool claim_sim(void *p, uint64_t *token)
 	if (s->fail_claim || s->expired) return false;
 	s->d.owner = *token = 123;
 	s->d.opened_before = s->d.exclusive = true;
+	s->d.timer = EXCLUSIVE_CLAIM_VERIFIED;
 	if (s->bad_readback) s->d.timeout++;
 	s->deadline = s->now + s->d.timeout;
 	return true;
@@ -138,6 +139,9 @@ static void init(struct sim *s)
 	s->obs.counters_valid = s->obs.local_session = true;
 	s->d.generation = 8;
 	s->d.timeout = WATCH_DEVICE_TIMEOUT;
+	s->d.counter_hz = 24000000u;
+	s->d.wd2_bark_ticks = s->d.counter_hz * WATCH_DEVICE_TIMEOUT;
+	s->d.timer = OPEN_WINDOW_INTACT;
 	s->d.running = s->d.adopted = s->d.apple_route = true;
 	s->deadline = WATCH_OPEN_TIMEOUT;
 }
@@ -256,6 +260,18 @@ static void bindings(void)
 	PRE_BAD(s.d.apple_route = false, WRONG_WATCHDOG);
 	PRE_BAD(s.d.running = false, WRONG_WATCHDOG);
 	PRE_BAD(s.d.timeout = 0, WRONG_WATCHDOG);
+	PRE_BAD(s.d.timer = TIMER_UNKNOWN, WRONG_WATCHDOG);
+	PRE_BAD(s.d.timer = EXCLUSIVE_CLAIM_VERIFIED, WRONG_WATCHDOG);
+	PRE_BAD(s.d.counter_hz = 0, WRONG_WATCHDOG);
+	PRE_BAD(s.d.counter_hz++, WRONG_WATCHDOG);
+	PRE_BAD(s.d.wd2_bark_ticks = 0, WRONG_WATCHDOG);
+	PRE_BAD(s.d.wd2_bark_ticks = 150u * s.d.counter_hz, WRONG_WATCHDOG);
+	PRE_BAD(s.d.wd2_bark_ticks--, WRONG_WATCHDOG);
+	POST_BAD(s.d.timer = TIMER_UNKNOWN, WRONG_WATCHDOG);
+	POST_BAD(s.d.timer = OPEN_WINDOW_INTACT, WRONG_WATCHDOG);
+	POST_BAD(s.d.counter_hz++, WRONG_WATCHDOG);
+	POST_BAD(s.d.wd2_bark_ticks++, WRONG_WATCHDOG);
+	POST_BAD(s.d.wd2_bark_ticks = 150u * s.d.counter_hz, WRONG_WATCHDOG);
 	puts("Binding checks passed, including signing mismatch and predecessor substitution.");
 }
 

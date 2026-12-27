@@ -105,6 +105,9 @@ static bool device_ok(const struct keeper *k, const struct device_snapshot *d)
 {
 	if (!d->generation || (k->hw_generation && d->generation != k->hw_generation) ||
 	    !d->adopted || !d->apple_route || !d->running ||
+	    d->counter_hz != 24000000u ||
+	    (uint64_t)d->wd2_bark_ticks != (uint64_t)d->counter_hz * WATCH_DEVICE_TIMEOUT ||
+	    d->timer != (k->token ? EXCLUSIVE_CLAIM_VERIFIED : OPEN_WINDOW_INTACT) ||
 	    d->timeout != WATCH_DEVICE_TIMEOUT || d->owner != k->token)
 		return false;
 	return k->token ? (d->exclusive && d->opened_before) : (!d->opened_before && !d->exclusive);
