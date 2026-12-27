@@ -236,10 +236,19 @@ def exercise(case, root, fixtures, release, custom_dtb, rust_library, packages, 
         print('Provisioned the packaged Stage 2 copy without changing the empty template')
     target, original = root / 'strict-stage2', root / 'strict-stage2-src'
     original.write_bytes(payload)
-    subprocess.run([wrapper, 'stage2', 'hook', original, target], check=True)
+    hook = [wrapper, 'stage2', 'hook', '--require-payloads', original, target]
+    subprocess.run(hook, check=True)
     subprocess.run([wrapper, 'stage2', 'verify', '--require-payloads', '--path', target], check=True)
     first = target.read_bytes()
-    subprocess.run([wrapper, 'stage2', 'sign', '--path', target], check=True)
+    # Enforcing images must be recomposed from the unsigned payload, never re-signed in place.
+    refused = subprocess.run([wrapper, 'stage2', 'sign', '--path', target], capture_output=True, text=True)
+    assert refused.returncode == 1, refused
+    assert refused.stderr.strip() == ('aurora-secboot: an enforcing Stage 2 needs a payload-aware updater '
+                                      'and stage2 hook --require-payloads.'), refused.stderr
+    assert first == target.read_bytes()
+    assert original.read_bytes() == payload
+    target.unlink()
+    subprocess.run(hook, check=True)
     assert first == target.read_bytes()
     output = update.sign(payload)
     assert output == first and output != payload

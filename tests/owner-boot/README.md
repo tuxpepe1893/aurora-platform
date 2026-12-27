@@ -11,7 +11,13 @@ Only use trusted source trees, packages and kernels. The tests run their code.
 
 Check out the matching `aurora-platform`, `fedora-aurora`, `aura` and
 `aurora-installer` trees as siblings. Use a build of the Fedora test packages
-with owner-template support. The components tested together are
+with owner-template support and a payload-aware updater. The enforcing test
+requires `stage2 hook --require-payloads` and checks that plain `stage2 sign`
+refuses the signed image without changing it. It then repeats the strict hook
+from the unsigned input and compares both outputs byte for byte. There is no
+fallback to an older signing interface.
+
+The following versions were tested together before this strict hook check
 
 - aura and aura-owner-stage2 1.0.0~b23-6
 - uboot-aurora 2026.07-34
