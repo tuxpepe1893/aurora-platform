@@ -222,6 +222,10 @@ and put back outside those profiles and when the service stops.
 | `rt_floor` (`kernel.sched_util_clamp_min_rt_default`) | `0`: realtime threads (threaded IRQs, PipeWire) no longer run their CPU at its top clock | at most `256` (never raised above the boot baseline): stops RT wakeups spiking clusters to max clock while keeping audio headroom | as found | as found |
 | `aspm` (PCIe ASPM policy) | `powersupersave`: Wi-Fi, Bluetooth and SD reader links use L1.1/L1.2 | `powersupersave` | as found | as found |
 | `eas` (`kernel.sched_energy_aware`, when the kernel reports EAS available via `sched_is_eas_possible()`; does not check for a registered energy model) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
+| `gpu_idle` (`/sys/class/drm/card*/device/idle_off_delay_ms`, 2–1000 ms) | `2`: power-gates GPU shader cores 2 ms after each frame (matching macOS) | `2` | as found | as found |
+| `cpuidle_gov` (`/sys/devices/system/cpu/cpuidle/current_governor`, when `teo` is available) | `teo`: Timer Events Oriented idle residency | `teo` | as found | as found |
+| `dirty_writeback` (`vm.dirty_writeback_centisecs`, never shortened below boot baseline) | `3000` (30 s): coalesces NVMe/ANS2 flush wakeups | at least `1500` (15 s) | as found | as found |
+| `nmi_watchdog` (`kernel.nmi_watchdog`, skipped when absent) | `0` | `0` | as found | as found |
 | `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `balanced` | `performance` |
 | `wifi_ps` (802.11 power save on `brcmfmac`, `apple_centauri`, `apple_centauri_t6050` managed station interfaces; respects per-connection NetworkManager overrides while superseding global `conf.d` defaults) | `on` | `on` | `off` | `off` |
 | `secondary_clusters` (opt-in, off by default; gated on `apple_sleep.cluster_power_down=Y` and `/sys/kernel/debug/apple-sleep/clusters`) | as found (`offline` when `secondary_clusters = on`) | as found | as found | as found |
