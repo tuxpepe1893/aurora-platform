@@ -158,9 +158,11 @@ GPU state, power and temperature come from 1 Hz samples with the GPU at least
 In `balanced` and `performance`, on a Mac with a battery and an `agx_stats`
 file from the GPU driver (`/sys/class/drm/card*/device/`), the daemon
 
-1. samples the GPU every 2 s, and every 0.5 s once it is at least 85 % busy
-   (the average since the last sample where the driver counts `busy_ns`, else
-   `util_device_percent`, which covers only about two frames),
+1. samples the GPU every 2 s while it is active, backing off exponentially up
+   to 10 s while the GPU is quiescent (under 10 % busy) to avoid idle wakeups,
+   and every 0.5 s once it is at least 85 % busy (the average since the last
+   sample where the driver counts `busy_ns`, else `util_device_percent`, which
+   covers only about two frames),
 2. calls it pressure when the `macsmc_soc_die` temperature is 90 °C or more, or
    when it is 84 °C or more and the busy GPU runs below the highest performance
    state seen since the profile was selected. On a cooler die a lower state does

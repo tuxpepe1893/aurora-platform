@@ -950,6 +950,40 @@ class HeadroomTests(unittest.TestCase):
         mac.run(1)
         self.assertEqual(mac.control.period, 0.5)
 
+    def test_polling_backs_off_during_sustained_gpu_idle_and_resets_on_activity(self):
+        mac = self.started()
+        self.assertEqual(mac.control.period, pb.HEADROOM_IDLE_PERIOD)
+        expected = [4.0, 8.0, 10.0, 10.0]
+        for target in expected:
+            mac.run(1, util=0, pstate=0)
+            self.assertEqual(mac.control.period, target)
+        # Light GPU activity snaps back to HEADROOM_IDLE_PERIOD immediately.
+        mac.run(1, util=25, pstate=4)
+        self.assertEqual(mac.control.period, pb.HEADROOM_IDLE_PERIOD)
+        # Missing stats while idle also back off instead of polling rapidly.
+        mac.run(1, util=None, pstate=None)
+        self.assertEqual(mac.control.period, 4.0)
+        # Saturation switches directly to HEADROOM_PERIOD.
+        mac.run(1, util=95, pstate=13)
+        self.assertEqual(mac.control.period, pb.HEADROOM_PERIOD)
+        # Dropping out of saturation returns to HEADROOM_IDLE_PERIOD.
+        mac.run(2, util=20, pstate=2)
+        self.assertEqual(mac.control.period, pb.HEADROOM_IDLE_PERIOD)
+
+    def test_refused_release_keeps_retry_cadence_instead_of_backing_off(self):
+        mac = self.started()
+        mac.run(20, die=96)
+        with CpuWrites(offline=['policy12']):
+            mac.run(2, util=0)
+            self.assertEqual(mac.control.period, pb.HEADROOM_IDLE_PERIOD)
+            mac.run(3, util=0)
+            self.assertEqual(mac.control.period, pb.HEADROOM_IDLE_PERIOD)
+        mac.run(1, util=0)
+        self.assertCaps(mac)
+        # Once caps are released, subsequent idle samples back off normally.
+        mac.run(1, util=0)
+        self.assertEqual(mac.control.period, 4.0)
+
 
 if __name__ == '__main__':
     unittest.main()
