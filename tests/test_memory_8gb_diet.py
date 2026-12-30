@@ -97,37 +97,46 @@ class Memory8GBDietTests(unittest.TestCase):
         self.assertEqual(self.sys_gen.read_text(), self.usr_gen.read_text())
 
     def test_generator_memory_thresholds(self):
-        expected = [
+        expected_8gb = [
             'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2',
             'MALLOC_ARENA_MAX=2',
         ]
-        # 7.3 GiB (MacBook Neo), 8 GiB, and exact 9 GiB boundary apply the diet.
+        expected_16gb = [
+            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=4',
+            'MALLOC_ARENA_MAX=4',
+        ]
+        # 7.3 GiB (MacBook Neo), 8 GiB, and exact 9 GiB boundary use arena_max=2.
         for kib in (7651440, 8388608, 9437184):
-            self.assertEqual(self._run_generator(self.usr_gen, kib), expected)
-        # Anything above 9 GiB (e.g. 9 GiB + 1 KiB, 16 GiB, 24 GiB) emits nothing.
-        for kib in (9437185, 16777216, 25165824):
+            self.assertEqual(self._run_generator(self.usr_gen, kib), expected_8gb)
+        # 9 GiB + 1 KiB through 18 GiB (including 15.08 GiB M4 16 GB Air) use arena_max=4.
+        for kib in (9437185, 15812608, 16777216, 18874368):
+            self.assertEqual(self._run_generator(self.usr_gen, kib), expected_16gb)
+        # Above 18 GiB (e.g. 18 GiB + 1 KiB, 24 GiB, 32 GiB) emits nothing.
+        for kib in (18874369, 25165824, 33554432):
             self.assertEqual(self._run_generator(self.usr_gen, kib), [])
-        # Missing meminfo or opt-out file emits nothing.
+        # Missing meminfo or opt-out file emits nothing on both tiers.
         self.assertEqual(self._run_generator(self.usr_gen, None), [])
         self.assertEqual(self._run_generator(self.usr_gen, 7651440, opt_out=True), [])
+        self.assertEqual(self._run_generator(self.usr_gen, 15812608, opt_out=True), [])
 
     def test_generator_respects_existing_env_overrides(self):
         # User set MALLOC_ARENA_MAX -> omit arena_max from both GLIBC_TUNABLES and MALLOC_ARENA_MAX.
-        out = self._run_generator(self.usr_gen, 7651440, extra_env={'MALLOC_ARENA_MAX': '8'})
-        self.assertEqual(out, [
-            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0',
-        ])
-        # User set GLIBC_TUNABLES -> leave GLIBC_TUNABLES untouched.
-        out = self._run_generator(self.usr_gen, 7651440, extra_env={'GLIBC_TUNABLES': 'glibc.malloc.hugetlb=1'})
-        self.assertEqual(out, [
-            'MALLOC_ARENA_MAX=2',
-        ])
-        # User set both -> emit nothing.
-        out = self._run_generator(self.usr_gen, 7651440, extra_env={
-            'GLIBC_TUNABLES': 'glibc.malloc.hugetlb=1',
-            'MALLOC_ARENA_MAX': '8',
-        })
-        self.assertEqual(out, [])
+        for kib, arena in ((7651440, '2'), (15812608, '4')):
+            out = self._run_generator(self.usr_gen, kib, extra_env={'MALLOC_ARENA_MAX': '8'})
+            self.assertEqual(out, [
+                'GLIBC_TUNABLES=glibc.malloc.hugetlb=0',
+            ])
+            # User set GLIBC_TUNABLES -> leave GLIBC_TUNABLES untouched.
+            out = self._run_generator(self.usr_gen, kib, extra_env={'GLIBC_TUNABLES': 'glibc.malloc.hugetlb=1'})
+            self.assertEqual(out, [
+                f'MALLOC_ARENA_MAX={arena}',
+            ])
+            # User set both -> emit nothing.
+            out = self._run_generator(self.usr_gen, kib, extra_env={
+                'GLIBC_TUNABLES': 'glibc.malloc.hugetlb=1',
+                'MALLOC_ARENA_MAX': '8',
+            })
+            self.assertEqual(out, [])
 
     @unittest.skipUnless(shutil.which('systemd-tmpfiles'), 'needs systemd-tmpfiles')
     def test_mthp_tmpfiles_overrides_vendor_and_yields_to_etc(self):

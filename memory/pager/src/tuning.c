@@ -144,6 +144,23 @@ int pager_apply_tuning(const struct pager_paths *paths,
 		if (path_exists(p))
 			(void)write_sysfs_str(p, "Y");
 
+		/*
+		 * Protect a warm compressed RAM floor from eager shrinker
+		 * writeback to NVMe while uncompressed RAM headroom is healthy
+		 * (matching XNU's VM compressor retention threshold).
+		 */
+		snprintf(p, sizeof(p), "%s/module/zswap/parameters/shrinker_min_pool_percent",
+			 paths->sys_root);
+		if (path_exists(p)) {
+			snprintf(numbuf, sizeof(numbuf), "%u",
+				 cfg->zswap_shrinker_min_pool_pct);
+			if (write_sysfs_str(p, numbuf) == 0) {
+				report->shrinker_min_pool_set = true;
+				report->active_shrinker_min_pool_pct =
+					cfg->zswap_shrinker_min_pool_pct;
+			}
+		}
+
 		bool high_density = (backingless_param != NULL) ||
 				    (report->wkdm_available && report->zswap_fallback_set);
 		unsigned int max_pool = choose_max_pool_pct(cfg, metrics->mem.mem_total_bytes,

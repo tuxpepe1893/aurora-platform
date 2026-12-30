@@ -104,10 +104,12 @@ class MemoryPagerTests(unittest.TestCase):
             for key in ('swap_dir', 'initial_chunk_mib', 'min_free_mib',
                         'min_free_percent', 'shrink_hysteresis_sec',
                         'grow_cooldown_sec', 'lru_gen_min_ttl_ms',
+                        'zswap_shrinker_min_pool_pct',
                         'encrypt_unencrypted', 'zswap_mode'):
                 self.assertIn(key, conf_text)
             self.assertIn('grow_cooldown_sec = 1', conf_lines)
             self.assertIn('lru_gen_min_ttl_ms = 0', conf_lines)
+            self.assertIn('zswap_shrinker_min_pool_pct = 50', conf_lines)
 
             self.assertTrue((stage / 'usr/share/doc/aurora-memory-pager/README.md').is_file())
 

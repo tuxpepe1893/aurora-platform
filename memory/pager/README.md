@@ -38,9 +38,11 @@ pressure management to Aurora Linux:
 - **Progressive enhancement across kernels.**
   - Detects `wkdm` and `zstd` dynamically in `/proc/crypto` and configures
     `/sys/module/zswap/parameters/*` (`compressor=wkdm`, `fallback_compressor=zstd`
-    when exposed, `shrinker_enabled=Y`, backingless mode when exposed,
-    RAM-adaptive `max_pool_percent` — `55%` on `<= 10 GiB` with backingless or
-    `wkdm+zstd`, `50%` otherwise).
+    when exposed, `shrinker_enabled=Y`, `shrinker_min_pool_percent=50` when
+    exposed to retain warm compressed RAM ahead of NVMe writeback like XNU's
+    VM compressor, backingless mode when exposed, RAM-adaptive
+    `max_pool_percent` — `55%` on `<= 10 GiB` with backingless or `wkdm+zstd`,
+    `50%` otherwise).
   - Prevents `zswap -> zram0` double-compression and `Write-error on swap-device`
     both at boot and at runtime: installs
     `/usr/lib/systemd/zram-generator.conf.d/90-aurora-pagerd.conf`

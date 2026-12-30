@@ -126,11 +126,12 @@ static int run_apply_tuning_cmd(const struct pager_paths *paths,
 	}
 	struct pager_tuning_report rep;
 	(void)pager_apply_tuning(paths, cfg, &m, &rep);
-	printf("zswap_configured=%s compressor=%s fallback=%s max_pool_pct=%u backingless=%s skipped_for_zram=%s mglru=%s min_ttl_ms=%u watermark_scale=%u swappiness=%d\n",
+	printf("zswap_configured=%s compressor=%s fallback=%s max_pool_pct=%u shrinker_min_pool_pct=%u backingless=%s skipped_for_zram=%s mglru=%s min_ttl_ms=%u watermark_scale=%u swappiness=%d\n",
 	       rep.zswap_configured ? "yes" : "no",
 	       rep.active_compressor[0] ? rep.active_compressor : "unchanged",
 	       rep.active_fallback[0] ? rep.active_fallback : "none",
 	       rep.active_max_pool_pct,
+	       rep.active_shrinker_min_pool_pct,
 	       rep.zswap_backingless ? "yes" : "no",
 	       rep.zswap_skipped_for_zram ? "yes" : "no",
 	       rep.mglru_enabled ? "yes" : "no",

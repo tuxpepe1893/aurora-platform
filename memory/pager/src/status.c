@@ -89,6 +89,7 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		"    \"compressor\": \"%s\",\n"
 		"    \"fallback_compressor\": \"%s\",\n"
 		"    \"max_pool_percent\": %u,\n"
+		"    \"shrinker_min_pool_percent\": %u,\n"
 		"    \"pool_total_size\": %llu,\n"
 		"    \"stored_pages\": %llu,\n"
 		"    \"written_back_pages\": %llu,\n"
@@ -141,6 +142,7 @@ int pager_format_status_json(const struct pager_runtime_status *st,
 		esc_comp,
 		esc_fb,
 		st->metrics.zswap.max_pool_percent,
+		st->metrics.zswap.shrinker_min_pool_percent,
 		(unsigned long long)st->metrics.zswap.pool_total_size,
 		(unsigned long long)st->metrics.zswap.stored_pages,
 		(unsigned long long)st->metrics.zswap.written_back_pages,

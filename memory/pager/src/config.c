@@ -143,6 +143,7 @@ void pager_config_defaults(struct pager_config *cfg)
 	cfg->zswap_mode = ZSWAP_MODE_AUTO;
 	cfg->apply_vm_tuning = true;
 	cfg->zswap_max_pool_pct = 0; /* auto */
+	cfg->zswap_shrinker_min_pool_pct = 50;
 	cfg->vm_swappiness = -1;     /* auto */
 	cfg->vm_watermark_scale = 200;
 	cfg->lru_gen_min_ttl_ms = 0;
@@ -325,6 +326,9 @@ int pager_config_load(struct pager_config *cfg, const char *path)
 				cfg->zswap_max_pool_pct = 0;
 			else if (parse_u64(val, &u) && u <= 80)
 				cfg->zswap_max_pool_pct = (unsigned int)u;
+		} else if (strcmp(key, "zswap_shrinker_min_pool_pct") == 0 &&
+			   parse_u64(val, &u) && u <= 100) {
+			cfg->zswap_shrinker_min_pool_pct = (unsigned int)u;
 		} else if (strcmp(key, "vm_swappiness") == 0) {
 			if (strcasecmp(val, "auto") == 0)
 				cfg->vm_swappiness = -1;

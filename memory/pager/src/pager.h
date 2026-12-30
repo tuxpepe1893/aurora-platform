@@ -127,6 +127,7 @@ struct pager_config {
 	enum pager_zswap_mode zswap_mode;
 	bool apply_vm_tuning;              /* default: true */
 	unsigned int zswap_max_pool_pct;   /* 0 = auto (55 backingless/wkdm+zstd, 50 <=10GiB, 35-40 >10GiB) */
+	unsigned int zswap_shrinker_min_pool_pct; /* default: 50 (0 = disable floor) */
 	int vm_swappiness;                 /* -1 = auto (180 compressed, 100 disk) */
 	unsigned int vm_watermark_scale;   /* default: 200 (~146 MiB kswapd runway on 8 GB) */
 	unsigned int lru_gen_min_ttl_ms;   /* default: 0 (avoid MGLRU kswapd premature OOM) */
@@ -162,6 +163,7 @@ struct pager_zswap_metrics {
 	bool backingless;
 	bool shrinker_enabled;
 	unsigned int max_pool_percent;
+	unsigned int shrinker_min_pool_percent;
 	char compressor[PAGER_NAME_MAX];
 	char fallback_compressor[PAGER_NAME_MAX];
 
@@ -237,11 +239,13 @@ struct pager_tuning_report {
 	bool zswap_skipped_for_zram;
 	bool zswap_backingless;
 	bool zswap_fallback_set;
+	bool shrinker_min_pool_set;
 	bool mglru_enabled;
 	bool vm_tuned;
 	char active_compressor[PAGER_NAME_MAX];
 	char active_fallback[PAGER_NAME_MAX];
 	unsigned int active_max_pool_pct;
+	unsigned int active_shrinker_min_pool_pct;
 	int active_swappiness;
 	unsigned int active_watermark_scale;
 	unsigned int active_min_ttl_ms;
