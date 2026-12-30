@@ -897,6 +897,7 @@ def main(argv: list[str] | None = None) -> int:
             compositor_rt="off",
             memory_low=cfg.memory_low,
             tier3_ecore_cap=cfg.tier3_ecore_cap,
+            tier3_timerslack=cfg.tier3_timerslack,
             background_slice_ecore_cap=cfg.background_slice_ecore_cap,
             terminal_ac_exempt=cfg.terminal_ac_exempt,
             adapter=cfg.adapter,

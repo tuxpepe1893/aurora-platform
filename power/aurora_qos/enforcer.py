@@ -27,7 +27,9 @@ from .state import (
     is_cgroup_owned_by_uid,
     is_pid_owned_by_uid,
     read_proc_starttime,
+    read_proc_timerslack_ns,
     read_proc_uids,
+    write_proc_timerslack_ns,
 )
 from .syscalls import (
     IOPRIO_CLASS_BE,
@@ -64,12 +66,20 @@ TIER1_UCLAMP_MIN_AC = 256
 TIER1_UCLAMP_MIN_BATTERY = 128
 TIER1_UCLAMP_MIN_POWER_SAVER = 0
 
+# XNU App Nap / Background timer coalescing parity (osfmk/arm/arm_timer.c:
+# timer_coalesce_bg_ns_max = 100 ms, LATENCY_QOS_TIER_3 = 75 ms).
+DEFAULT_TIMERSLACK_NS = 50_000
+TIER3_TIMERSLACK_NS_AC = 50_000_000
+TIER3_TIMERSLACK_NS_BATTERY = 100_000_000
+
 TIER1_MEMORY_LOW_MAX_BYTES = 512 * 1024 * 1024
 TIER1_MEMORY_LOW_MIN_BYTES = 64 * 1024 * 1024
 
 TERMINAL_CLASSES = frozenset({
     "alacritty",
     "com.mitchellh.ghostty",
+    "com.raggesilver.blackbox",
+    "contour",
     "foot",
     "footclient",
     "ghostty",
@@ -77,11 +87,14 @@ TERMINAL_CLASSES = frozenset({
     "gnome-terminal-server",
     "kitty",
     "konsole",
+    "kwi",
     "org.codeberg.dnkl.foot",
+    "org.contourterminal.contour",
     "org.gnome.console",
     "org.gnome.ptyxis",
     "org.gnome.terminal",
     "org.kde.konsole",
+    "org.kde.kwi",
     "org.wezfurlong.wezterm",
     "ptyxis",
     "rio",
@@ -568,6 +581,14 @@ def compute_tier1_uclamp_min(power: PowerState) -> int:
     return TIER1_UCLAMP_MIN_AC if power.on_ac else TIER1_UCLAMP_MIN_BATTERY
 
 
+def compute_tier3_timerslack_ns(config: QosConfig, power: PowerState) -> int | None:
+    if config.tier3_timerslack == "off":
+        return None
+    if not power.on_ac or power.is_power_saver:
+        return TIER3_TIMERSLACK_NS_BATTERY
+    return TIER3_TIMERSLACK_NS_AC
+
+
 @dataclass
 class EnforcementSummary:
     tier1_pids: int = 0
@@ -613,7 +634,7 @@ class QosEnforcer:
         self._hidden_cg_since: dict[str, float] = {}
         # The time that the last pass went by.
         self._applied_at = self._clock()
-        self._applied_pid_state: dict[int, tuple[int, int | None, int | None]] = {}
+        self._applied_pid_state: dict[int, tuple] = {}
         self._applied_pid_tids: dict[int, set[tuple[int, int]]] = {}
         self._applied_cg_state: dict[str, tuple[int, int | None]] = {}
         self._prev_fg_cpu_ticks: dict[int, tuple[float, int]] = {}
@@ -787,6 +808,9 @@ class QosEnforcer:
                         self.syscalls.ioprio_set(tid, int(orig_ioprio), who=IOPRIO_WHO_PROCESS)
                     except OSError:
                         pass
+                orig_slack = entry.get("timerslack_ns")
+                if orig_slack is not None:
+                    write_proc_timerslack_ns(tid, int(orig_slack), proc_root=self.proc_root)
                 self.state.forget_thread(tid)
                 continue
 
@@ -818,6 +842,14 @@ class QosEnforcer:
                     self.syscalls.ioprio_set(tid, restore_ioprio, who=IOPRIO_WHO_PROCESS)
                 except OSError:
                     pass
+                restore_slack = (
+                    int(existing_baseline["timerslack_ns"])
+                    if existing_baseline is not None and existing_baseline.get("timerslack_ns") is not None
+                    else DEFAULT_TIMERSLACK_NS
+                )
+                cur_slack = read_proc_timerslack_ns(tid, proc_root=self.proc_root)
+                if cur_slack is not None and cur_slack >= TIER3_TIMERSLACK_NS_AC:
+                    write_proc_timerslack_ns(tid, restore_slack, proc_root=self.proc_root)
             elif (
                 prev_state is not None
                 and prev_state[0] == TIER_FOCUSED
@@ -882,6 +914,8 @@ class QosEnforcer:
                         self.syscalls.ioprio_set(tid, int(saved["ioprio"]), who=IOPRIO_WHO_PROCESS)
                     except OSError:
                         pass
+                if saved.get("timerslack_ns") is not None:
+                    write_proc_timerslack_ns(tid, int(saved["timerslack_ns"]), proc_root=self.proc_root)
                 if uclamp_min == 0:
                     self.state.forget_thread(tid)
                 new_applied_tids.add(tid_key)
@@ -930,6 +964,14 @@ class QosEnforcer:
                     self.syscalls.ioprio_set(tid, restore_ioprio, who=IOPRIO_WHO_PROCESS)
                 except OSError:
                     pass
+                restore_slack = (
+                    int(existing_baseline["timerslack_ns"])
+                    if existing_baseline is not None and existing_baseline.get("timerslack_ns") is not None
+                    else DEFAULT_TIMERSLACK_NS
+                )
+                cur_slack = read_proc_timerslack_ns(tid, proc_root=self.proc_root)
+                if cur_slack is not None and cur_slack >= TIER3_TIMERSLACK_NS_AC:
+                    write_proc_timerslack_ns(tid, restore_slack, proc_root=self.proc_root)
                 new_applied_tids.add(tid_key)
             else:
                 if uclamp_min == 0 or not self.syscalls.uclamp_supported:
@@ -974,8 +1016,18 @@ class QosEnforcer:
         self._applied_pid_state[pid] = desired_state
         self._applied_pid_tids[pid] = new_applied_tids
 
-    def _apply_tier3_pid(self, pid: int, ecore_cap: int | None) -> None:
-        desired_state = (TIER_HIDDEN, None, ecore_cap if self.syscalls.uclamp_supported else None)
+    def _apply_tier3_pid(
+        self,
+        pid: int,
+        ecore_cap: int | None,
+        timerslack_ns: int | None = None,
+    ) -> None:
+        desired_state = (
+            TIER_HIDDEN,
+            None,
+            ecore_cap if self.syscalls.uclamp_supported else None,
+            timerslack_ns,
+        )
         same_state = self._applied_pid_state.get(pid) == desired_state
         already_tids = self._applied_pid_tids.get(pid, set()) if same_state else set()
         existing_baseline = self._find_clean_pid_baseline(pid)
@@ -1000,17 +1052,24 @@ class QosEnforcer:
             if cur_attr.sched_policy in PROTECTED_POLICIES:
                 continue
 
+            orig_slack = read_proc_timerslack_ns(tid, proc_root=self.proc_root) if timerslack_ns is not None else None
             saved = self.state.threads.get(str(tid))
             if saved is None or saved.get("starttime") != starttime:
                 if existing_baseline is not None:
                     self.state.record_thread_from_baseline(tid, pid, starttime, existing_baseline)
+                    if orig_slack is not None and self.state.threads[str(tid)].get("timerslack_ns") is None:
+                        self.state.threads[str(tid)]["timerslack_ns"] = orig_slack
+                        self.state.dirty = True
                 else:
                     try:
                         orig_ioprio = self.syscalls.ioprio_get(tid, who=IOPRIO_WHO_PROCESS)
                     except OSError:
                         orig_ioprio = None
-                    self.state.record_thread(tid, pid, starttime, cur_attr, orig_ioprio)
+                    self.state.record_thread(tid, pid, starttime, cur_attr, orig_ioprio, timerslack_ns=orig_slack)
                 saved = self.state.threads.get(str(tid))
+            elif orig_slack is not None and saved.get("timerslack_ns") is None:
+                saved["timerslack_ns"] = orig_slack
+                self.state.dirty = True
 
             base_nice = int(saved["nice"]) if saved else int(cur_attr.sched_nice)
             demote_nice = max(base_nice, 10)
@@ -1038,6 +1097,11 @@ class QosEnforcer:
                 )
             except OSError:
                 pass
+
+            if timerslack_ns is not None and saved is not None and saved.get("timerslack_ns") is not None:
+                target_slack = max(int(saved["timerslack_ns"]), int(timerslack_ns))
+                write_proc_timerslack_ns(tid, target_slack, proc_root=self.proc_root)
+
             new_applied_tids.add(tid_key)
 
         self._applied_pid_state[pid] = desired_state
@@ -1100,6 +1164,19 @@ class QosEnforcer:
 
         self._applied_cg_state[cg_dir] = desired_key
 
+    def _bg_slice_cap_enabled(self, power: PowerState | None) -> bool:
+        mode = self.config.background_slice_ecore_cap
+        if isinstance(mode, bool):
+            return mode
+        if mode == "on":
+            return True
+        if mode == "off":
+            return False
+        # "auto": mirror macOS Background QoS on battery or in power-saver.
+        if power is None:
+            return False
+        return (not power.on_ac) or power.is_power_saver
+
     def enforce_background_slice(
         self,
         background_slice_dir: str | None,
@@ -1107,6 +1184,7 @@ class QosEnforcer:
         active_audio_pids: set[int] | frozenset[int] = frozenset(),
         compositor_pid: int | None = None,
         session_uid: int | None = None,
+        power: PowerState | None = None,
     ) -> bool:
         """Optionally cap user background.slice to E-cores when configured and free of RT/audio/Tier-0."""
         eff_uid = self.session_uid if session_uid is None else session_uid
@@ -1117,7 +1195,7 @@ class QosEnforcer:
             return False
 
         should_cap = (
-            self.config.background_slice_ecore_cap
+            self._bg_slice_cap_enabled(power)
             and self.topology.is_asymmetric
             and self.topology.ecore_uclamp_max is not None
             and self.syscalls.uclamp_supported
@@ -1338,15 +1416,17 @@ class QosEnforcer:
                     if self._should_apply_tier3_ecore_cap(app_ids, power, fg_busy)
                     else None
                 )
-                self._apply_tier3_pid(pid, cap)
+                slack_ns = compute_tier3_timerslack_ns(self.config, power)
+                self._apply_tier3_pid(pid, cap, timerslack_ns=slack_ns)
                 summary.tier3_pids += 1
 
-        # 4. Optional background.slice E-core cap (opt-in via qos.conf).
+        # 4. Background.slice E-core cap (auto on battery/power-saver, or on/off via qos.conf).
         summary.background_slice_capped = self.enforce_background_slice(
             background_slice_dir,
             active_audio_pids=verified_audio_pids,
             compositor_pid=snapshot.compositor_pid,
             session_uid=eff_uid,
+            power=power,
         )
 
         return summary

@@ -156,6 +156,7 @@ class ConfigAndSyscallsTests(unittest.TestCase):
                 "compositor_rt = off\n"
                 "memory_low = off\n"
                 "tier3_ecore_cap = off\n"
+                "tier3_timerslack = off\n"
                 "background_slice_ecore_cap = on\n"
                 "terminal_ac_exempt = off\n"
                 "adapter = sway\n"
@@ -166,10 +167,16 @@ class ConfigAndSyscallsTests(unittest.TestCase):
             self.assertEqual(cfg.compositor_rt, "off")
             self.assertFalse(cfg.memory_low)
             self.assertEqual(cfg.tier3_ecore_cap, "off")
-            self.assertTrue(cfg.background_slice_ecore_cap)
+            self.assertEqual(cfg.tier3_timerslack, "off")
+            self.assertEqual(cfg.background_slice_ecore_cap, "on")
             self.assertFalse(cfg.terminal_ac_exempt)
             self.assertEqual(cfg.adapter, "sway")
             self.assertEqual(len(warnings), 1)
+            # Shipped qos.conf keeps defaults (auto for timerslack and background_slice_ecore_cap).
+            shipped = load_config(ROOT / "power/qos.conf")
+            self.assertEqual(shipped, QosConfig())
+            self.assertEqual(shipped.tier3_timerslack, "auto")
+            self.assertEqual(shipped.background_slice_ecore_cap, "auto")
 
     def test_sched_attr_size_and_arch_numbers(self):
         self.assertEqual(ctypes.sizeof(SchedAttr), 56)

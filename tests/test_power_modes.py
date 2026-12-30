@@ -22,7 +22,11 @@ class Legs(unittest.TestCase):
         self.aspm.write_text('[default] performance powersave powersupersave\n')
         self.eas = self.base / 'eas'
         self.eas.write_text('0\n')
-        self.no_platform = {'_platform_root': str(self.base / 'no-platform'), 'wifi_ps': 'off'}
+        self.no_platform = {
+            '_platform_root': str(self.base / 'no-platform'),
+            'wifi_ps': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off',
+            'dirty_writeback': 'off', 'nmi_watchdog': 'off',
+        }
         self.legs = {
             'rt_floor': (str(self.rt), {'power-saver': '0', 'balanced.battery': '256'}),
             'aspm': (str(self.aspm), {'power-saver': 'powersupersave', 'balanced.battery': 'powersupersave'}),
@@ -230,7 +234,11 @@ class Platform(unittest.TestCase):
             (d / 'name').write_text('apple-smc\n')
             (d / 'choices').write_text('low-power balanced performance\n')
             (d / 'profile').write_text('balanced\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'wifi_ps': 'off', '_platform_root': str(root)})
+            legs = pm.legs_from_config({
+                'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'wifi_ps': 'off',
+                'dirty_writeback': 'off', 'nmi_watchdog': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off',
+                '_platform_root': str(root),
+            })
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
             leg = legs[0]
             leg.start()
@@ -257,7 +265,11 @@ class Platform(unittest.TestCase):
         self.assertEqual(pm.load_config(str(ROOT / 'power/power-modes.conf')), {})
 
     def test_off(self):
-        self.assertEqual(pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off', 'wifi_ps': 'off'}), [])
+        self.assertEqual(pm.legs_from_config({
+            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            'wifi_ps': 'off', 'dirty_writeback': 'off', 'nmi_watchdog': 'off',
+            'gpu_idle': 'off', 'cpuidle_gov': 'off',
+        }), [])
 
     def test_budget_handlers_are_left_to_aurora_power_budget(self):
         with tempfile.TemporaryDirectory() as t:
@@ -267,7 +279,11 @@ class Platform(unittest.TestCase):
                 (d / 'name').write_text(name + '\n')
                 (d / 'choices').write_text('low-power balanced performance\n')
                 (d / 'profile').write_text('low-power\n')
-            legs = pm.legs_from_config({'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'wifi_ps': 'off', '_platform_root': t})
+            legs = pm.legs_from_config({
+                'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'wifi_ps': 'off',
+                'dirty_writeback': 'off', 'nmi_watchdog': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off',
+                '_platform_root': t,
+            })
             self.assertEqual([leg.name for leg in legs], ['platform:apple-smc'])
 
     def test_profile_daemon_that_drives_the_class_owns_it(self):
@@ -279,7 +295,7 @@ class Platform(unittest.TestCase):
             (d / 'profile').write_text('balanced\n')
             rt = Path(t) / 'rt'
             rt.write_text('1024\n')
-            legs = pm.legs_from_config({'aspm': 'off', 'wifi_ps': 'off', '_platform_root': t},
+            legs = pm.legs_from_config({'aspm': 'off', 'wifi_ps': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off', '_platform_root': t},
                                        legs={'rt_floor': (str(rt), {'power-saver': '0'})})
             for leg in legs:
                 leg.start()
@@ -421,6 +437,7 @@ class SecondaryClusters(unittest.TestCase):
         )
         self.base_conf = {
             'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off', 'wifi_ps': 'off',
+            'dirty_writeback': 'off', 'nmi_watchdog': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off',
             '_cpu_root': str(self.cpu_root),
             '_cluster_param': str(self.param),
             '_clusters_debugfs': str(self.debugfs),
@@ -694,6 +711,7 @@ class WifiPowersave(unittest.TestCase):
     def make_leg(self, extra=None):
         conf = {
             'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            'dirty_writeback': 'off', 'nmi_watchdog': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off',
             '_net_root': str(self.net),
             '_wifi_iw_available': True,
             '_wifi_is_managed': lambda iface: self.managed.get(iface, False),
@@ -855,6 +873,138 @@ class WifiPowersave(unittest.TestCase):
         self.assertEqual(pm.apply_legs([leg], 'power-saver', False, 'adapter', reconcile_wifi=True), ['wifi_ps'])
         self.assertEqual(self.states['wlan0'], 'on')
         self.assertFalse(leg._needs_retry)
+
+
+class GpuIdle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.drm = Path(self.tmp.name) / 'drm'
+        dev = self.drm / 'card0' / 'device'
+        dev.mkdir(parents=True)
+        self.idle_file = dev / 'idle_off_delay_ms'
+        self.idle_file.write_text('16\n')
+        self.base_conf = {
+            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            'wifi_ps': 'off', 'dirty_writeback': 'off', 'nmi_watchdog': 'off',
+            'cpuidle_gov': 'off', '_drm_root': str(self.drm),
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_battery_and_power_saver_pin_2ms_and_restore_on_ac(self):
+        legs = pm.legs_from_config(self.base_conf)
+        self.assertEqual([leg.name for leg in legs], ['gpu_idle'])
+        leg = legs[0]
+        self.assertTrue(leg.start())
+        self.assertEqual(leg.baseline, '16')
+        # AC balanced stays at boot baseline 16.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'adapter'), [])
+        self.assertEqual(self.idle_file.read_text().strip(), '16')
+        # Battery balanced pins 2 ms.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery'), ['gpu_idle'])
+        self.assertEqual(self.idle_file.read_text().strip(), '2')
+        # AC balanced restores 16 ms.
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'adapter'), ['gpu_idle'])
+        self.assertEqual(self.idle_file.read_text().strip(), '16')
+        # Power saver pins 2 ms even on AC.
+        self.assertEqual(pm.apply_legs([leg], 'power-saver', False, 'adapter'), ['gpu_idle'])
+        self.assertEqual(self.idle_file.read_text().strip(), '2')
+        # Daemon stop restores boot baseline 16.
+        leg.end()
+        self.assertEqual(self.idle_file.read_text().strip(), '16')
+
+    def test_crash_recovery_preserves_saved_baseline_and_rejects_bad_config(self):
+        saved = Path(self.tmp.name) / 'baselines.json'
+        leg = pm.legs_from_config(self.base_conf)[0]
+        self.assertTrue(leg.start())
+        pm.save_baselines([leg], str(saved))
+        leg.apply('power-saver', 'battery')
+        self.assertEqual(self.idle_file.read_text().strip(), '2')
+        # Simulated restart sees '2' in sysfs, keeps saved '16' baseline.
+        conf = dict(self.base_conf, **{'gpu_idle.performance': '9999', 'gpu_idle.balanced.adapter': '40'})
+        leg2 = pm.legs_from_config(conf)[0]
+        self.assertTrue(leg2.start(pm.load_baselines(str(saved))))
+        self.assertEqual(leg2.baseline, '16')
+        self.assertTrue(leg2.apply('balanced', 'adapter'))
+        self.assertEqual(self.idle_file.read_text().strip(), '40')
+        # Invalid 9999 was ignored, so performance restores baseline 16.
+        self.assertTrue(leg2.apply('performance', 'adapter'))
+        self.assertEqual(self.idle_file.read_text().strip(), '16')
+
+
+class CpuidleGov(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cpuidle = Path(self.tmp.name) / 'cpuidle'
+        self.cpuidle.mkdir()
+        self.cur = self.cpuidle / 'current_governor'
+        self.avail = self.cpuidle / 'available_governors'
+        self.cur.write_text('menu\n')
+        self.avail.write_text('ladder menu teo\n')
+        self.base_conf = {
+            'rt_floor': 'off', 'aspm': 'off', 'eas': 'off', 'platform': 'off',
+            'wifi_ps': 'off', 'dirty_writeback': 'off', 'nmi_watchdog': 'off',
+            'gpu_idle': 'off', '_cpuidle_root': str(self.cpuidle),
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_selects_teo_on_battery_and_skips_when_unavailable(self):
+        leg = pm.legs_from_config(self.base_conf)[0]
+        self.assertTrue(leg.start())
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'adapter'), [])
+        self.assertEqual(pm.apply_legs([leg], 'balanced', False, 'battery'), ['cpuidle_gov'])
+        self.assertEqual(self.cur.read_text().strip(), 'teo')
+        leg.end()
+        self.assertEqual(self.cur.read_text().strip(), 'menu')
+
+        # Without teo in available_governors, leg disables cleanly.
+        self.avail.write_text('ladder menu\n')
+        leg2 = pm.legs_from_config(self.base_conf)[0]
+        self.assertFalse(leg2.start())
+
+
+class DirtyWritebackAndNmi(unittest.TestCase):
+    def test_dirty_writeback_floor_at_baseline_and_nmi_watchdog(self):
+        with tempfile.TemporaryDirectory() as t:
+            wb = Path(t) / 'dirty_writeback_centisecs'
+            wb.write_text('500\n')
+            nmi = Path(t) / 'nmi_watchdog'
+            nmi.write_text('1\n')
+            legs_spec = {
+                'dirty_writeback': (str(wb), {'power-saver': '3000', 'balanced.battery': '1500'}),
+                'nmi_watchdog': (str(nmi), {'power-saver': '0', 'balanced.battery': '0'}),
+            }
+            conf = {'platform': 'off', 'wifi_ps': 'off', 'gpu_idle': 'off', 'cpuidle_gov': 'off'}
+            legs = pm.legs_from_config(conf, legs_spec)
+            for leg in legs:
+                self.assertTrue(leg.start())
+            self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'battery'),
+                             ['dirty_writeback', 'nmi_watchdog'])
+            self.assertEqual(wb.read_text().strip(), '1500')
+            self.assertEqual(nmi.read_text().strip(), '0')
+            self.assertEqual(pm.apply_legs(legs, 'power-saver', False, 'battery'), ['dirty_writeback'])
+            self.assertEqual(wb.read_text().strip(), '3000')
+            self.assertEqual(pm.apply_legs(legs, 'balanced', False, 'adapter'),
+                             ['dirty_writeback', 'nmi_watchdog'])
+            self.assertEqual(wb.read_text().strip(), '500')
+            self.assertEqual(nmi.read_text().strip(), '1')
+
+            # Admin baseline higher than default (6000 > 1500/3000) is never shortened on battery.
+            wb.write_text('6000\n')
+            legs2 = pm.legs_from_config(conf, {'dirty_writeback': legs_spec['dirty_writeback']})
+            self.assertTrue(legs2[0].start())
+            self.assertEqual(pm.apply_legs(legs2, 'balanced', False, 'battery'), [])
+            self.assertEqual(pm.apply_legs(legs2, 'power-saver', False, 'battery'), [])
+            self.assertEqual(wb.read_text().strip(), '6000')
+            # Explicit admin config override still wins.
+            conf_override = dict(conf, **{'dirty_writeback.balanced.battery': '2000'})
+            legs3 = pm.legs_from_config(conf_override, {'dirty_writeback': legs_spec['dirty_writeback']})
+            self.assertTrue(legs3[0].start())
+            self.assertEqual(pm.apply_legs(legs3, 'balanced', False, 'battery'), ['dirty_writeback'])
+            self.assertEqual(wb.read_text().strip(), '2000')
 
 
 if __name__ == '__main__':

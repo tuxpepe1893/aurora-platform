@@ -11,6 +11,8 @@ DEFAULT_CONFIG_PATH = "/etc/aurora/qos.conf"
 
 VALID_COMPOSITOR_RT = frozenset({"auto", "off"})
 VALID_TIER3_ECORE_CAP = frozenset({"auto", "off"})
+VALID_TIER3_TIMERSLACK = frozenset({"auto", "off"})
+VALID_BG_SLICE_ECORE_CAP = frozenset({"auto", "on", "off"})
 VALID_ADAPTERS = frozenset({"auto", "hyprland", "sway", "niri", "kwin", "gnome", "fallback"})
 TRUE_VALUES = frozenset({"on", "yes", "1", "true"})
 FALSE_VALUES = frozenset({"off", "no", "0", "false"})
@@ -21,7 +23,8 @@ class QosConfig:
     compositor_rt: str = "auto"
     memory_low: bool = True
     tier3_ecore_cap: str = "auto"
-    background_slice_ecore_cap: bool = False
+    tier3_timerslack: str = "auto"
+    background_slice_ecore_cap: str | bool = "auto"
     terminal_ac_exempt: bool = True
     adapter: str = "auto"
 
@@ -42,6 +45,19 @@ def _parse_choice(key: str, raw: str, valid: frozenset[str], default: str, warn)
         return val
     warn(f"qos.conf: invalid value for {key}: {raw!r}; using default {default!r}")
     return default
+
+
+def _parse_bg_slice_cap(key: str, raw: str, default: str | bool, warn) -> str:
+    val = raw.strip().lower()
+    if val == "auto":
+        return "auto"
+    if val in TRUE_VALUES:
+        return "on"
+    if val in FALSE_VALUES:
+        return "off"
+    fallback = default if isinstance(default, str) else ("on" if default else "off")
+    warn(f"qos.conf: invalid value for {key}: {raw!r}; using default {fallback!r}")
+    return fallback
 
 
 def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
@@ -66,6 +82,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
     compositor_rt = defaults.compositor_rt
     memory_low = defaults.memory_low
     tier3_ecore_cap = defaults.tier3_ecore_cap
+    tier3_timerslack = defaults.tier3_timerslack
     background_slice_ecore_cap = defaults.background_slice_ecore_cap
     terminal_ac_exempt = defaults.terminal_ac_exempt
     adapter = defaults.adapter
@@ -77,8 +94,10 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
             memory_low = _parse_bool(key, val, defaults.memory_low, warn)
         elif key == "tier3_ecore_cap":
             tier3_ecore_cap = _parse_choice(key, val, VALID_TIER3_ECORE_CAP, defaults.tier3_ecore_cap, warn)
+        elif key == "tier3_timerslack":
+            tier3_timerslack = _parse_choice(key, val, VALID_TIER3_TIMERSLACK, defaults.tier3_timerslack, warn)
         elif key == "background_slice_ecore_cap":
-            background_slice_ecore_cap = _parse_bool(key, val, defaults.background_slice_ecore_cap, warn)
+            background_slice_ecore_cap = _parse_bg_slice_cap(key, val, defaults.background_slice_ecore_cap, warn)
         elif key == "terminal_ac_exempt":
             terminal_ac_exempt = _parse_bool(key, val, defaults.terminal_ac_exempt, warn)
         elif key == "adapter":
@@ -90,6 +109,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
         compositor_rt=compositor_rt,
         memory_low=memory_low,
         tier3_ecore_cap=tier3_ecore_cap,
+        tier3_timerslack=tier3_timerslack,
         background_slice_ecore_cap=background_slice_ecore_cap,
         terminal_ac_exempt=terminal_ac_exempt,
         adapter=adapter,

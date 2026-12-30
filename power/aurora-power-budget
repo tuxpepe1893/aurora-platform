@@ -98,7 +98,9 @@ THERMAL = '/sys/class/thermal'
 HWMON = '/sys/class/hwmon'
 DIE_ZONE = 'macsmc_soc_die'     # hottest SoC die sensor, the same name on every Mac
 HEADROOM_PROFILES = ('balanced', 'performance')
-HEADROOM_IDLE_PERIOD = 2.0      # seconds between GPU samples until it is saturated
+HEADROOM_IDLE_PERIOD = 2.0      # seconds between GPU samples while active but not saturated
+HEADROOM_IDLE_MAX_PERIOD = 10.0 # ceiling during sustained GPU idle (cuts idle wakeups 5x)
+HEADROOM_IDLE_UTIL = 10         # percent: below this the GPU is quiescent and polling backs off
 HEADROOM_PERIOD = 0.5           # seconds between samples, and steps down, while it is
 HEADROOM_SATURATED = 85         # percent: the GPU limits the frame rate from here
 HEADROOM_UNSATURATED = 75       # percent: below this it does not
@@ -695,6 +697,7 @@ class GpuHeadroom:
         self.gpu.busy = None
         self.util = self.pstate = self.temp = None
         self.saturated = False
+        self.idle_period = HEADROOM_IDLE_PERIOD
         self.low = self.missing = 0
         self.clear_since = None     # start of the current stretch without pressure
 
@@ -717,7 +720,7 @@ class GpuHeadroom:
 
     @property
     def period(self):
-        return HEADROOM_PERIOD if self.saturated else HEADROOM_IDLE_PERIOD
+        return HEADROOM_PERIOD if self.saturated else self.idle_period
 
     @property
     def capping(self):
@@ -742,10 +745,16 @@ class GpuHeadroom:
             if self.util is not None and self.util >= HEADROOM_SATURATED:
                 # The caps wait for the next sample, one short period away.
                 self.saturated = True
+                self.idle_period = HEADROOM_IDLE_PERIOD
                 self.temp_path = self.find_temp()
                 self.temp = self.die_temp()
             elif self.capping:
+                self.idle_period = HEADROOM_IDLE_PERIOD
                 self.release()      # refused when the GPU stopped being saturated
+            elif self.util is None or self.util < HEADROOM_IDLE_UTIL:
+                self.idle_period = min(HEADROOM_IDLE_MAX_PERIOD, self.idle_period * 2.0)
+            else:
+                self.idle_period = HEADROOM_IDLE_PERIOD
             return
         if self.low >= HEADROOM_LOW_SAMPLES or self.missing >= HEADROOM_MISSING_SAMPLES:
             self.end()
