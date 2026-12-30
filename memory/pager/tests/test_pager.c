@@ -201,6 +201,7 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.grow_cooldown_sec == 1);
 	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_AUTO);
 	assert(cfg.zswap_mode == ZSWAP_MODE_AUTO);
+	assert(cfg.zswap_shrinker_min_pool_pct == 50);
 	assert(cfg.vm_watermark_scale == 200);
 	assert(cfg.lru_gen_min_ttl_ms == 0);
 	assert(cfg.mlock_daemon == true);
@@ -219,6 +220,7 @@ static void test_config_defaults_and_loading(void)
 		"grow_cooldown_sec = 4\n"
 		"encrypt_unencrypted = require\n"
 		"zswap_mode = enable\n"
+		"zswap_shrinker_min_pool_pct = 60\n"
 		"vm_swappiness = 180\n"
 		"vm_watermark_scale_factor = 250\n"
 		"lru_gen_min_ttl_ms = 1500\n"
@@ -233,18 +235,21 @@ static void test_config_defaults_and_loading(void)
 	assert(cfg.grow_cooldown_sec == 4);
 	assert(cfg.encrypt_unencrypted == ENCRYPT_MODE_REQUIRE);
 	assert(cfg.zswap_mode == ZSWAP_MODE_ENABLE);
+	assert(cfg.zswap_shrinker_min_pool_pct == 60);
 	assert(cfg.vm_swappiness == 180);
 	assert(cfg.vm_watermark_scale == 250);
 	assert(cfg.lru_gen_min_ttl_ms == 1500);
 	assert(cfg.mlock_daemon == false);
 
-	/* Explicit 0 overrides are accepted for grow_cooldown_sec and lru_gen_min_ttl_ms. */
+	/* Explicit 0 overrides are accepted for grow_cooldown_sec, lru_gen_min_ttl_ms, and zswap_shrinker_min_pool_pct. */
 	write_file_str(conf,
 		"grow_cooldown_sec = 0\n"
-		"lru_gen_min_ttl_ms = 0\n");
+		"lru_gen_min_ttl_ms = 0\n"
+		"zswap_shrinker_min_pool_pct = 0\n");
 	assert(pager_config_load(&cfg, conf) == 0);
 	assert(cfg.grow_cooldown_sec == 0);
 	assert(cfg.lru_gen_min_ttl_ms == 0);
+	assert(cfg.zswap_shrinker_min_pool_pct == 0);
 
 	/* Missing config is non-fatal (returns 0, keeps defaults). */
 	assert(pager_config_load(&cfg, "/tmp/does-not-exist-aurora-pager.conf") == 0);
@@ -975,8 +980,8 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	/* Create mock sysfs/sysctl writable files */
 	const char *zparams[] = {
 		"enabled", "compressor", "fallback_compressor",
-		"shrinker_enabled", "max_pool_percent",
-		"accept_threshold_percent", "backingless"
+		"shrinker_enabled", "shrinker_min_pool_percent",
+		"max_pool_percent", "accept_threshold_percent", "backingless"
 	};
 	for (size_t i = 0; i < sizeof(zparams) / sizeof(zparams[0]); i++) {
 		snprintf(p, sizeof(p), "%s/module/zswap/parameters/%s",
@@ -1020,6 +1025,8 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	assert(rep.zswap_configured == true);
 	assert(rep.zswap_backingless == true);
 	assert(rep.zswap_fallback_set == true);
+	assert(rep.shrinker_min_pool_set == true);
+	assert(rep.active_shrinker_min_pool_pct == 50);
 	assert(rep.mglru_enabled == true);
 	assert(rep.active_swappiness == 180);
 	assert(rep.active_max_pool_pct == 55);
@@ -1036,6 +1043,9 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/max_pool_percent", paths.sys_root);
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "55") == 0);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/shrinker_min_pool_percent", paths.sys_root);
+	read_file_str(p, val, sizeof(val));
+	assert(strcmp(val, "50") == 0);
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/backingless", paths.sys_root);
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "Y") == 0);
@@ -1096,9 +1106,11 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	read_file_str(p, val, sizeof(val));
 	assert(strcmp(val, "N") == 0);
 
-	/* Stock kernel with zstd-only zswap on 8 GiB RAM (no backingless, no fallback): 50% */
+	/* Stock kernel with zstd-only zswap on 8 GiB RAM (no backingless, no fallback, no shrinker_min_pool_percent): 50% */
 	m.swaps.has_zram = false;
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/fallback_compressor", paths.sys_root);
+	unlink(p);
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/shrinker_min_pool_percent", paths.sys_root);
 	unlink(p);
 	snprintf(p, sizeof(p), "%s/crypto", paths.proc_root);
 	write_file_str(p, "name : zstd\ntype : scomp\n");
@@ -1107,6 +1119,7 @@ static void test_tuning_wkdm_fallback_zram_and_mglru(void)
 	assert(rep.wkdm_available == false);
 	assert(rep.zswap_configured == true);
 	assert(rep.zswap_fallback_set == false);
+	assert(rep.shrinker_min_pool_set == false);
 	assert(rep.active_max_pool_pct == 50);
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/max_pool_percent", paths.sys_root);
 	read_file_str(p, val, sizeof(val));
@@ -1451,6 +1464,8 @@ static void test_metrics_parsers_and_swap_dir(void)
 	write_file_str(p, "50\n");
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/shrinker_enabled", paths.sys_root);
 	write_file_str(p, "Y\n");
+	snprintf(p, sizeof(p), "%s/module/zswap/parameters/shrinker_min_pool_percent", paths.sys_root);
+	write_file_str(p, "50\n");
 	snprintf(p, sizeof(p), "%s/module/zswap/parameters/backingless", paths.sys_root);
 	write_file_str(p, "Y\n");
 
@@ -1477,6 +1492,7 @@ static void test_metrics_parsers_and_swap_dir(void)
 	assert(m.zswap.enabled == true);
 	assert(m.zswap.backingless == true);
 	assert(m.zswap.shrinker_enabled == true);
+	assert(m.zswap.shrinker_min_pool_percent == 50);
 	assert(m.zswap.max_pool_percent == 50);
 	assert(strcmp(m.zswap.compressor, "wkdm") == 0);
 	assert(strcmp(m.zswap.fallback_compressor, "zstd") == 0);

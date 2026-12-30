@@ -156,6 +156,11 @@ int pager_read_zswap(const struct pager_paths *paths,
 			 paths->sys_root);
 		read_bool_file(p, &out->shrinker_enabled);
 
+		snprintf(p, sizeof(p), "%s/module/zswap/parameters/shrinker_min_pool_percent",
+			 paths->sys_root);
+		if (read_u64_file(p, &u))
+			out->shrinker_min_pool_percent = (unsigned int)u;
+
 		snprintf(p, sizeof(p), "%s/module/zswap/parameters/compressor",
 			 paths->sys_root);
 		read_small_file(p, out->compressor, sizeof(out->compressor));
