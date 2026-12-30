@@ -31,8 +31,11 @@ desktop memory waste while leaving 16+ GB Macs untouched:
   2 MiB hugepages without inflating small desktop heaps and glibc thread arenas.
 - **glibc malloc arena and THP diet**: `/usr/lib/systemd/{system,user}-environment-generators/50-aurora-mem-8gb`
   sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=2` and
-  `MALLOC_ARENA_MAX=2` when `MemTotal <= 9 GiB`, yielding to any
-  variable already set in `/etc/environment`, `/etc/environment.d/`, or `~/.config/environment.d/`.
+  `MALLOC_ARENA_MAX=2` when `MemTotal <= 9 GiB`, and
+  `GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=4` and
+  `MALLOC_ARENA_MAX=4` on 16 GB Macs (`9 GiB < MemTotal <= 18 GiB`), yielding to
+  any variable already set in `/etc/environment`, `/etc/environment.d/`, or
+  `~/.config/environment.d/`.
 - **Volatile journald cap**: `aurora-mem-8gb.service` installs `/run/systemd/journald.conf.d/50-aurora-mem-8gb.conf`
   before `systemd-journald.service` (`RuntimeMaxUse=32M`, `RuntimeMaxFileSize=8M`).
 - **Background content indexers gated to `> 9 GiB`**: user unit drop-ins for `kde-baloo.service`,
