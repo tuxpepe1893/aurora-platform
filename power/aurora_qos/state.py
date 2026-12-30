@@ -52,6 +52,35 @@ def read_proc_starttime(tid: int, proc_root: str = "/proc") -> int | None:
         return None
 
 
+def read_proc_timerslack_ns(tid: int, proc_root: str = "/proc") -> int | None:
+    """Return /proc/<tid>/timerslack_ns as an int, or None if absent/unreadable."""
+    path = os.path.join(proc_root, str(tid), "timerslack_ns")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        val = int(raw)
+        return val if val >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_proc_timerslack_ns(tid: int, slack_ns: int, proc_root: str = "/proc") -> bool:
+    """Write /proc/<tid>/timerslack_ns without following symlinks. Returns True on success."""
+    if slack_ns < 0:
+        return False
+    path = os.path.join(proc_root, str(tid), "timerslack_ns")
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            os.write(fd, f"{int(slack_ns)}\n".encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
 def read_proc_uids(pid: int, proc_root: str = "/proc") -> tuple[int, int] | None:
     """Return (real_uid, effective_uid) from /proc/<pid>/status, or None."""
     if pid <= 0:
@@ -236,13 +265,17 @@ class StateStore:
         starttime: int,
         attr: SchedAttr,
         ioprio: int | None,
+        timerslack_ns: int | None = None,
     ) -> None:
         key = str(tid)
         if key in self.threads:
             # Keep original baseline unless PID/TID was reused.
             if self.threads[key].get("starttime") == starttime:
+                if timerslack_ns is not None and self.threads[key].get("timerslack_ns") is None:
+                    self.threads[key]["timerslack_ns"] = int(timerslack_ns)
+                    self.dirty = True
                 return
-        self.threads[key] = {
+        entry = {
             "tid": tid,
             "pid": pid,
             "starttime": starttime,
@@ -254,6 +287,9 @@ class StateStore:
             "uclamp_max": int(attr.sched_util_max),
             "ioprio": ioprio,
         }
+        if timerslack_ns is not None:
+            entry["timerslack_ns"] = int(timerslack_ns)
+        self.threads[key] = entry
         self.dirty = True
 
     def record_thread_from_baseline(
@@ -268,7 +304,7 @@ class StateStore:
         if key in self.threads:
             if self.threads[key].get("starttime") == starttime:
                 return
-        self.threads[key] = {
+        entry = {
             "tid": tid,
             "pid": pid,
             "starttime": starttime,
@@ -280,6 +316,9 @@ class StateStore:
             "uclamp_max": int(baseline.get("uclamp_max", UCLAMP_MAX_DEFAULT)),
             "ioprio": baseline.get("ioprio"),
         }
+        if baseline.get("timerslack_ns") is not None:
+            entry["timerslack_ns"] = int(baseline["timerslack_ns"])
+        self.threads[key] = entry
         self.dirty = True
 
     def forget_thread(self, tid: int) -> None:
@@ -435,6 +474,10 @@ def _restore_single_thread(
             if exc.errno == errno.ESRCH:
                 return "gone"
             return f"error:ioprio_set({tid}): {exc}"
+
+    orig_slack = entry.get("timerslack_ns")
+    if orig_slack is not None:
+        write_proc_timerslack_ns(tid, int(orig_slack), proc_root=proc_root)
 
     return "restored"
 

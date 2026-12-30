@@ -1084,6 +1084,133 @@ class EnforcerTests(unittest.TestCase):
                             f"Forbidden knob/call {token!r} found in executable AST of {src.relative_to(ROOT)}: {val!r}",
                         )
 
+    def test_tier3_timerslack_xnu_parity_and_crash_recovery(self):
+        rel_chat = "/user.slice/user-1000.slice/app.slice/app-chat.scope"
+        rel_big = "/user.slice/user-1000.slice/app.slice/app-bigslack.scope"
+        _make_app_cgroup(self.cg, rel_chat, [6001])
+        _make_app_cgroup(self.cg, rel_big, [6002])
+        _make_fake_proc(self.proc, 6000, comm="fgapp", starttime=50, cgroup_rel="/user.slice/app.slice")
+        _make_fake_proc(self.proc, 6001, comm="chat", starttime=51, cgroup_rel=rel_chat)
+        _make_fake_proc(self.proc, 6002, comm="bigslack", starttime=52, cgroup_rel=rel_big)
+        (self.proc / "6001" / "timerslack_ns").write_text("50000\n", encoding="utf-8")
+        (self.proc / "6002" / "timerslack_ns").write_text("200000000\n", encoding="utf-8")
+        self.syscalls.init_thread(6000)
+        self.syscalls.init_thread(6001)
+        self.syscalls.init_thread(6002)
+
+        enf = QosEnforcer(
+            QosConfig(),
+            self.topo,
+            self.syscalls,
+            self.state,
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            foreground_busy_fn=lambda _: True,
+        )
+        snap = DesktopSnapshot(
+            adapter="kwin",
+            compositor_pid=500,
+            compositor_name="kwin_wayland",
+            has_visibility=True,
+            focused_pid=6000,
+            windows=(
+                WindowInfo("w0", 6000, "fgapp", focused=True, visible=True),
+                WindowInfo("w1", 6001, "chat", focused=False, visible=False),
+                WindowInfo("w2", 6002, "bigslack", focused=False, visible=False),
+            ),
+        )
+        # Grace window starts at t=10.0, expires at t=12.0.
+        enf.apply(snap, PowerState("balanced", on_ac=True), now=10.0)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "50000")
+
+        # After grace on AC: raised to 50 ms; larger existing 200 ms slack is never tightened.
+        enf.apply(snap, PowerState("balanced", on_ac=True), now=12.0)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "50000000")
+        self.assertEqual((self.proc / "6002" / "timerslack_ns").read_text().strip(), "200000000")
+
+        # Unplug to battery: raised to XNU timer_coalesce_bg_ns_max (100 ms).
+        enf.apply(snap, PowerState("balanced", on_ac=False), now=13.0)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "100000000")
+        self.assertEqual((self.proc / "6002" / "timerslack_ns").read_text().strip(), "200000000")
+        self.state.flush(force=True)
+
+        # Simulate crash recovery via recover_state(): exact saved baselines restored!
+        res = recover_state(
+            state_path=str(self.state_path),
+            syscalls=self.syscalls,
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+        )
+        self.assertTrue(res.clean)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "50000")
+        self.assertEqual((self.proc / "6002" / "timerslack_ns").read_text().strip(), "200000000")
+
+        # Focusing the demoted app immediately restores timerslack_ns too.
+        enf2 = QosEnforcer(
+            QosConfig(),
+            self.topo,
+            self.syscalls,
+            StateStore(str(self.state_path)),
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            foreground_busy_fn=lambda _: True,
+        )
+        enf2.apply(snap, PowerState("power-saver", on_ac=False), now=20.0)
+        enf2.apply(snap, PowerState("power-saver", on_ac=False), now=22.0)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "100000000")
+        focused_snap = DesktopSnapshot(
+            adapter="kwin",
+            compositor_pid=500,
+            compositor_name="kwin_wayland",
+            has_visibility=True,
+            focused_pid=6001,
+            windows=(WindowInfo("w1", 6001, "chat", focused=True, visible=True),),
+        )
+        enf2.apply(focused_snap, PowerState("power-saver", on_ac=False), now=23.0)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "50000")
+
+        # tier3_timerslack = off leaves timerslack_ns untouched.
+        enf_off = QosEnforcer(
+            QosConfig(tier3_timerslack="off"),
+            self.topo,
+            self.syscalls,
+            StateStore(str(self.state_path)),
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            foreground_busy_fn=lambda _: True,
+        )
+        enf_off.apply(snap, PowerState("balanced", on_ac=False), now=30.0)
+        enf_off.apply(snap, PowerState("balanced", on_ac=False), now=32.0)
+        self.assertEqual((self.proc / "6001" / "timerslack_ns").read_text().strip(), "50000")
+
+    def test_background_slice_ecore_cap_auto_follows_battery_and_power_saver(self):
+        bg_rel = "/user.slice/user-1000.slice/user@1000.service/background.slice"
+        bg_dir = _make_app_cgroup(self.cg, bg_rel, [5201])
+        _make_fake_proc(self.proc, 5201, comm="baloo_file", starttime=500, cgroup_rel=bg_rel)
+        self.syscalls.init_thread(5201, policy=SCHED_NORMAL)
+
+        # Default QosConfig() uses background_slice_ecore_cap = "auto".
+        enf = QosEnforcer(
+            QosConfig(),
+            self.topo,
+            self.syscalls,
+            self.state,
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+        )
+        # AC balanced: uncapped.
+        self.assertFalse(enf.enforce_background_slice(str(bg_dir), power=PowerState("balanced", on_ac=True)))
+        self.assertEqual((bg_dir / "cpu.uclamp.max").read_text().strip(), "max")
+        # Battery balanced: capped to E-cores (macOS Background QoS parity).
+        self.assertTrue(enf.enforce_background_slice(str(bg_dir), power=PowerState("balanced", on_ac=False)))
+        self.assertNotEqual((bg_dir / "cpu.uclamp.max").read_text().strip(), "max")
+        # AC power-saver: stays capped.
+        self.assertTrue(enf.enforce_background_slice(str(bg_dir), power=PowerState("power-saver", on_ac=True)))
+        self.assertNotEqual((bg_dir / "cpu.uclamp.max").read_text().strip(), "max")
+        # Plugged back into AC balanced: cap lifted immediately!
+        self.assertFalse(enf.enforce_background_slice(str(bg_dir), power=PowerState("balanced", on_ac=True)))
+        self.assertEqual((bg_dir / "cpu.uclamp.max").read_text().strip(), "max")
+
 
 if __name__ == "__main__":
     unittest.main()
