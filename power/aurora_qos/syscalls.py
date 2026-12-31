@@ -52,9 +52,20 @@ IOPRIO_CLASS_NONE = 0
 IOPRIO_CLASS_RT = 1
 IOPRIO_CLASS_BE = 2
 IOPRIO_CLASS_IDLE = 3
+IOPRIO_CLASS_INVALID = 7
 
 IOPRIO_CLASS_SHIFT = 13
 IOPRIO_PRIO_MASK = (1 << IOPRIO_CLASS_SHIFT) - 1
+IOPRIO_LEVEL_MASK = 0x7
+IOPRIO_HINT_SHIFT = 3
+IOPRIO_HINT_MASK = 0x3FF
+IOPRIO_MAX_VALUE = 0xFFFF
+IOPRIO_VALID_CLASSES = frozenset({
+    IOPRIO_CLASS_NONE,
+    IOPRIO_CLASS_RT,
+    IOPRIO_CLASS_BE,
+    IOPRIO_CLASS_IDLE,
+})
 
 
 def ioprio_prio_value(cls: int, data: int = 0) -> int:
@@ -67,6 +78,32 @@ def ioprio_prio_class(mask: int) -> int:
 
 def ioprio_prio_data(mask: int) -> int:
     return int(mask) & IOPRIO_PRIO_MASK
+
+
+def parse_valid_ioprio(val) -> int | None:
+    """Validate a 16-bit Linux ioprio value matching linux/block/ioprio.c:ioprio_check_cap().
+
+    Enforces:
+    - Non-bool int fitting in unsigned 16-bit kernel representation (0..0xFFFF).
+    - Supported class in {NONE (0), RT (1), BE (2), IDLE (3)} (rejecting classes 4..7).
+    - IOPRIO_CLASS_NONE requires level (bits 2..0) == 0.
+    - Preserves supported 10-bit hint bits (bits 12..3).
+    """
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    if val < 0 or val > IOPRIO_MAX_VALUE:
+        return None
+    cls = ioprio_prio_class(val)
+    if cls not in IOPRIO_VALID_CLASSES:
+        return None
+    level = val & IOPRIO_LEVEL_MASK
+    if cls == IOPRIO_CLASS_NONE and level != 0:
+        return None
+    return val
+
+
+def is_valid_ioprio(val) -> bool:
+    return parse_valid_ioprio(val) is not None
 
 
 class SchedAttr(ctypes.Structure):
@@ -93,6 +130,8 @@ class SchedAttr(ctypes.Structure):
     def clone(self) -> SchedAttr:
         copy = SchedAttr()
         ctypes.memmove(ctypes.byref(copy), ctypes.byref(self), ctypes.sizeof(SchedAttr))
+        if getattr(self, "_clamp_only", False):
+            copy._clamp_only = True
         return copy
 
 
@@ -132,6 +171,21 @@ class SyscallOps(ABC):
     """Injectable interface for scheduler and I/O priority syscalls."""
 
     uclamp_supported: bool = True
+    split_fair_updates: bool = False
+
+    def fair_slice_runtime(self, tid: int, current: SchedAttr, proc_root: str) -> int | None:
+        """Return the fair sched_setattr input, or None when ownership is unknown."""
+        return None
+
+    def set_fair_policy(self, tid: int, policy: int, reset: bool) -> None:
+        raise NotImplementedError
+
+    def get_static_nice(self, tid: int) -> int:
+        """Return the retained fair nice, even while the task is real-time."""
+        raise NotImplementedError
+
+    def set_fair_nice(self, tid: int, nice: int) -> None:
+        raise NotImplementedError
 
     @abstractmethod
     def sched_getattr(self, tid: int) -> SchedAttr:
@@ -152,6 +206,46 @@ class SyscallOps(ABC):
 
 class LinuxSyscallOps(SyscallOps):
     """Direct libc.syscall implementation for Linux aarch64 and x86_64."""
+
+    split_fair_updates = True
+
+    def fair_slice_runtime(self, tid: int, current: SchedAttr, proc_root: str) -> int | None:
+        # sched_getattr returns the effective slice for both a default
+        # and an explicit slice of the same length. Use the kernel's
+        # per-thread ownership bit and check both fields from one read.
+        try:
+            with open(os.path.join(proc_root, str(tid), "sched"), "rb") as stream:
+                fields = {}
+                for line in stream:
+                    name, _, value = line.partition(b":")
+                    key = name.strip()
+                    if key in (b"se.slice", b"se.custom_slice"):
+                        if key in fields:
+                            return None
+                        fields[key] = value.strip()
+        except OSError:
+            return None
+        if fields.get(b"se.slice") != str(current.sched_runtime).encode("ascii"):
+            return None
+        custom = fields.get(b"se.custom_slice")
+        if custom == b"0":
+            return 0
+        if custom == b"1" and current.sched_runtime:
+            return current.sched_runtime
+        return None
+
+    def set_fair_policy(self, tid: int, policy: int, reset: bool) -> None:
+        # _sched_setscheduler copies se.slice only when se.custom_slice
+        # is set. sched_getattr cannot expose that distinction to us.
+        if policy not in (SCHED_NORMAL, SCHED_BATCH):
+            raise OSError(errno.EINVAL, "expected a fair scheduler policy")
+        os.sched_setscheduler(tid, policy | (os.SCHED_RESET_ON_FORK if reset else 0), os.sched_param(0))
+
+    def get_static_nice(self, tid: int) -> int:
+        return os.getpriority(os.PRIO_PROCESS, tid)
+
+    def set_fair_nice(self, tid: int, nice: int) -> None:
+        os.setpriority(os.PRIO_PROCESS, tid, nice)
 
     def __init__(self, machine: str | None = None, libc=None):
         self._nr = syscall_numbers_for_arch(machine)
@@ -191,6 +285,29 @@ class LinuxSyscallOps(SyscallOps):
             raise OSError(err, os.strerror(err))
         return attr
 
+    def _is_clamp_only_fallback(self, tid: int, orig_attr: SchedAttr, stripped: SchedAttr) -> bool:
+        """True when stripping SCHED_FLAG_UTIL_CLAMP leaves no intended policy/nice/priority mutation (R7-17)."""
+        if (stripped.sched_flags & SCHED_FLAG_KEEP_ALL) == SCHED_FLAG_KEEP_ALL:
+            return True
+        if getattr(orig_attr, "_clamp_only", False):
+            return True
+        if stripped.sched_flags & SCHED_FLAG_RESET_ON_FORK:
+            if stripped.sched_flags & SCHED_FLAG_KEEP_PARAMS:
+                return True
+            try:
+                live = self.sched_getattr(tid)
+            except (OSError, TypeError):
+                return False
+            if (
+                int(live.sched_policy) == int(stripped.sched_policy)
+                and int(live.sched_nice) == int(stripped.sched_nice)
+                and int(live.sched_priority) == int(stripped.sched_priority)
+                and (int(live.sched_flags) & ~SCHED_FLAG_RESET_ON_FORK)
+                == (int(stripped.sched_flags) & ~SCHED_FLAG_RESET_ON_FORK)
+            ):
+                return True
+        return False
+
     def sched_setattr(self, tid: int, attr: SchedAttr) -> None:
         working = attr.clone()
         working.size = SCHED_ATTR_SIZE
@@ -199,8 +316,12 @@ class LinuxSyscallOps(SyscallOps):
             working.sched_flags &= ~SCHED_FLAG_UTIL_CLAMP
             working.sched_util_min = 0
             working.sched_util_max = 0
-            if working.sched_flags == SCHED_FLAG_KEEP_ALL:
+            if (working.sched_flags & SCHED_FLAG_KEEP_ALL) == SCHED_FLAG_KEEP_ALL:
+                if working.sched_flags & SCHED_FLAG_RESET_ON_FORK:
+                    raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
                 return
+            if self._is_clamp_only_fallback(tid, attr, working):
+                raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
 
         rc = self._raw_sched_setattr(tid, working)
         if rc == 0:
@@ -208,14 +329,19 @@ class LinuxSyscallOps(SyscallOps):
 
         err = ctypes.get_errno() or errno.EINVAL
         if err == errno.EOPNOTSUPP and (working.sched_flags & SCHED_FLAG_UTIL_CLAMP):
-            # Kernel lacks CONFIG_UCLAMP_TASK: disable uclamp globally and retry policy/nice if needed.
+            # Kernel lacks CONFIG_UCLAMP_TASK: disable uclamp globally and retry policy/nice ONLY if
+            # a real policy/nice/priority mutation remains (never apply bare RESET_ON_FORK — R7-17).
             self.uclamp_supported = False
             fallback = working.clone()
             fallback.sched_flags &= ~SCHED_FLAG_UTIL_CLAMP
             fallback.sched_util_min = 0
             fallback.sched_util_max = 0
             if (fallback.sched_flags & SCHED_FLAG_KEEP_ALL) == SCHED_FLAG_KEEP_ALL:
+                if fallback.sched_flags & SCHED_FLAG_RESET_ON_FORK:
+                    raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
                 return
+            if self._is_clamp_only_fallback(tid, attr, fallback):
+                raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))
             rc2 = self._raw_sched_setattr(tid, fallback)
             if rc2 == 0:
                 return
@@ -236,12 +362,15 @@ class LinuxSyscallOps(SyscallOps):
         return int(rc)
 
     def ioprio_set(self, tid: int, ioprio: int, who: int = IOPRIO_WHO_PROCESS) -> None:
+        valid_ioprio = parse_valid_ioprio(ioprio)
+        if valid_ioprio is None:
+            raise OSError(errno.EINVAL, f"invalid Linux ioprio encoding: {ioprio!r}")
         ctypes.set_errno(0)
         rc = self._syscall(
             ctypes.c_long(self._nr["ioprio_set"]),
             ctypes.c_int(who),
             ctypes.c_int(tid),
-            ctypes.c_int(ioprio),
+            ctypes.c_int(valid_ioprio),
         )
         if rc < 0:
             err = ctypes.get_errno() or errno.EINVAL

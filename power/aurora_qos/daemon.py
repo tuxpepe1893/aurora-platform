@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 import glob
+import inspect
 import json
 import os
 import pwd
@@ -35,9 +36,11 @@ from .power import PowerMonitor
 from .state import (
     DEFAULT_CGROUP_ROOT,
     DEFAULT_STATE_PATH,
+    STATE_ERROR,
     StateStore,
     _atomic_write_json,
     is_pid_owned_by_uid,
+    parse_valid_uid,
     recover_state,
 )
 from .syscalls import LinuxSyscallOps, SyscallOps
@@ -49,6 +52,8 @@ WATCHDOG_POLL_SECONDS = 0.5
 WATCHDOG_MIN_INTERVAL_SECONDS = 0.25
 IDLE_RECONCILE_SECONDS = 5.0
 REDISCOVER_INTERVAL_SECONDS = 5.0
+ADAPTER_INIT_BACKOFF_INITIAL_SECONDS = 30.0
+ADAPTER_INIT_BACKOFF_MAX_SECONDS = 300.0
 MIN_HUMAN_UID = 1000
 GRAPHICAL_SESSION_TYPES = frozenset({"wayland", "x11", "mir"})
 USER_SESSION_CLASSES = frozenset({"user", "user-early", "user-incomplete"})
@@ -90,8 +95,9 @@ def _read_kv_file(path: str) -> dict[str, str]:
 
 
 def _verify_run_user_dir(rdir: str, uid: int) -> bool:
-    """Verify /run/user/<uid> via lstat: real directory (not symlink) owned by non-root uid."""
-    if uid <= 0:
+    """Verify /run/user/<uid> via lstat: real directory (not symlink) owned by valid non-root uid (R7-22)."""
+    uid_int = parse_valid_uid(uid)
+    if uid_int is None:
         return False
     try:
         st = os.lstat(rdir)
@@ -99,7 +105,7 @@ def _verify_run_user_dir(rdir: str, uid: int) -> bool:
         return False
     if not stat.S_ISDIR(st.st_mode):
         return False
-    if st.st_uid != uid:
+    if st.st_uid != uid_int:
         return False
     return True
 
@@ -169,10 +175,8 @@ def _discover_logind_graphical_session(
         if sclass and sclass not in USER_SESSION_CLASSES:
             return None
         uid_str = kv.get("UID", "")
-        if not uid_str.isdigit():
-            return None
-        uid = int(uid_str)
-        if uid <= 0:
+        uid = parse_valid_uid(uid_str)
+        if uid is None:
             return None
         if not sclass and uid < min_uid:
             return None
@@ -266,10 +270,8 @@ def discover_user_session(
         return None
 
     for name in entries:
-        if not name.isdigit():
-            continue
-        uid = int(name)
-        if uid < min_uid or _is_greeter_username(uid):
+        uid = parse_valid_uid(name)
+        if uid is None or uid < min_uid or _is_greeter_username(uid):
             continue
         rdir = os.path.join(run_user_root, name)
         if not _verify_run_user_dir(rdir, uid):
@@ -317,6 +319,8 @@ def select_adapter(
     *,
     proc_root: str = "/proc",
     cgroup_root: str = DEFAULT_CGROUP_ROOT,
+    skip_adapters: frozenset[str] = frozenset(),
+    on_connect_failure: Callable[[str], None] | None = None,
 ) -> CompositorAdapter:
     """Discover and connect the highest-priority compositor adapter.
 
@@ -374,6 +378,9 @@ def select_adapter(
     else:
         order = ["hyprland", "sway", "niri", "kwin", "gnome", "fallback"]
 
+    if skip_adapters:
+        order = [name for name in order if name == "fallback" or name not in skip_adapters]
+
     for name in order:
         adapter = _build(name)
         if adapter is None:
@@ -381,6 +388,8 @@ def select_adapter(
         if adapter.connect():
             return adapter
         adapter.close()
+        if name != "fallback" and on_connect_failure is not None:
+            on_connect_failure(name)
 
     fallback = CgroupFallbackAdapter(
         app_slice_dir=app_slice,
@@ -417,6 +426,7 @@ class QosDaemon:
         adapter_selector=None,
         persist_state: bool = True,
         write_status: bool = True,
+        adapter_init_backoff_seconds: float = ADAPTER_INIT_BACKOFF_INITIAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.config = config
@@ -430,6 +440,9 @@ class QosDaemon:
         self._write_status_enabled = write_status
         self._clock = clock
         self._startup_recovered = False
+        # Block all persistence/unlink operations until startup confirms STATE_MISSING or STATE_LOADED.
+        self._state_load_blocked = bool(persist_state)
+        self._pending_recovery_flush = False
 
         self.topology: CpuTopology = discover_topology(cpu_root=cpu_root)
         self.syscalls: SyscallOps = syscalls or LinuxSyscallOps()
@@ -440,6 +453,7 @@ class QosDaemon:
             self.syscalls,
             self.state,
             enabled=(config.compositor_rt != "off"),
+            persist_state=persist_state,
             proc_root=proc_root,
             drm_root=drm_root,
             proc_sys_kernel=proc_sys_kernel,
@@ -456,6 +470,7 @@ class QosDaemon:
             cgroup_root=cgroup_root,
             clock=clock,
             session_uid=session.uid if session is not None else None,
+            persist_state=persist_state,
         )
 
         self._injected_adapter = adapter
@@ -471,28 +486,122 @@ class QosDaemon:
         self._last_status_payload: dict | None = None
         self._last_full_step: float = 0.0
         self._last_watchdog_check: float = 0.0
+        self._adapter_init_backoff_seconds: float = max(0.0, float(adapter_init_backoff_seconds))
+        self._adapter_backoff_until: dict[str, float] = {}
+        self._adapter_backoff_delay: dict[str, float] = {}
+        self._adapter_init_failures: dict[str, int] = {}
 
     def request_stop(self, *_args) -> None:
         self._stop = True
 
+    def _retry_pending_recovery_flush(self) -> bool:
+        """Retry flushing/clearing the exact post-recovery StateStore before allowing new acquisition."""
+        if not self._pending_recovery_flush:
+            return True
+        if self.state.is_empty():
+            try:
+                self.state.clear_file()
+            except OSError:
+                return False
+        else:
+            self.state.dirty = True
+            try:
+                self.state.flush(force=True)
+            except OSError:
+                return False
+        self._pending_recovery_flush = False
+        return True
+
     def recover_stale_state(self, now: float | None = None) -> None:
-        """Recover pre-crash baselines from state.json and adopt any live retained RT compositor."""
-        self._startup_recovered = True
+        """Recover pre-crash baselines from state.json and adopt any retained records for retry.
+
+        - On unreadable/corrupted state.json (STATE_ERROR), retains the file untouched on disk
+          and keeps _state_load_blocked=True so shutdown/step never unlink or overwrite it.
+        - On flush_failed after in-memory recovery, retains the exact post-recovery StateStore
+          (never reloading the stale pre-recovery file from disk) and retries persisting/clearing
+          it before permitting new ownership acquisition.
+        """
         if not self.persist_state:
+            self._startup_recovered = True
+            self._state_load_blocked = False
+            self._pending_recovery_flush = False
             return
-        recover_state(
+
+        if self._pending_recovery_flush:
+            if not self._retry_pending_recovery_flush():
+                return
+            self._state_load_blocked = False
+            self._startup_recovered = True
+            self.enforcer.adopt_retained_state()
+            if self.state.compositor is not None:
+                self.compositor_rt.reconcile_retained_state(now=now)
+            return
+
+        res = recover_state(
             state_path=self.state_path,
             syscalls=self.syscalls,
             proc_root=self.proc_root,
             cgroup_root=self.cgroup_root,
+            for_daemon=True,
         )
-        self.state.threads.clear()
-        self.state.cgroups.clear()
-        self.state.compositor = None
+        if res.load_failed:
+            self._state_load_blocked = True
+            self._startup_recovered = False
+            return
+
+        # Populate self.state from the exact post-recovery store (never reload stale disk state).
+        if res.retained_store is not None:
+            self.state.threads = {
+                k: {
+                    fk: (dict(fv) if isinstance(fv, dict) else list(fv) if isinstance(fv, list) else fv)
+                    for fk, fv in v.items()
+                }
+                for k, v in res.retained_store.threads.items()
+            }
+            self.state.cgroups = {
+                k: {ak: (dict(av) if isinstance(av, dict) else av) for ak, av in v.items()}
+                for k, v in res.retained_store.cgroups.items()
+            }
+            self.state.compositor = (
+                {
+                    fk: (dict(fv) if isinstance(fv, dict) else list(fv) if isinstance(fv, list) else fv)
+                    for fk, fv in res.retained_store.compositor.items()
+                }
+                if res.retained_store.compositor is not None
+                else None
+            )
+            self.state.inheritance_sources = dict(res.retained_store.inheritance_sources)
+            self.state.recent_forks = dict(res.retained_store.recent_forks)
+            self.state.pending_inherited = {
+                k: {
+                    fk: (dict(fv) if isinstance(fv, dict) else list(fv) if isinstance(fv, list) else fv)
+                    for fk, fv in v.items()
+                }
+                for k, v in res.retained_store.pending_inherited.items()
+            }
+        else:
+            self.state.threads.clear()
+            self.state.cgroups.clear()
+            self.state.compositor = None
+            self.state.pending_inherited.clear()
+            self.state.inheritance_sources.clear()
+            self.state.recent_forks.clear()
         self.state.dirty = False
-        self.state.load()
+
+        self._state_load_blocked = False
+        self.enforcer.adopt_retained_state()
         if self.state.compositor is not None:
-            self.compositor_rt.adopt_from_state(now=now)
+            self.compositor_rt.reconcile_retained_state(now=now)
+
+        if res.flush_failed:
+            if not self.state.is_empty():
+                self.state.dirty = True
+            self._pending_recovery_flush = True
+            self._startup_recovered = False
+            return
+
+        self._pending_recovery_flush = False
+        self._startup_recovered = True
 
     def _discover_session(self) -> UserSession | None:
         if self._session_discoverer is not None:
@@ -503,24 +612,79 @@ class QosDaemon:
             systemd_run_root=self.systemd_run_root,
         )
 
-    def _select_adapter(self) -> CompositorAdapter:
+    def _active_backoff_adapters(self, now: float) -> frozenset[str]:
+        expired = [name for name, until in self._adapter_backoff_until.items() if now >= until]
+        for name in expired:
+            del self._adapter_backoff_until[name]
+        return frozenset(self._adapter_backoff_until.keys())
+
+    def _record_adapter_init_failure(self, adapter_name: str, now: float) -> None:
+        if not adapter_name or adapter_name == "fallback" or self._adapter_init_backoff_seconds <= 0:
+            return
+        self._adapter_init_failures[adapter_name] = self._adapter_init_failures.get(adapter_name, 0) + 1
+        prev_delay = self._adapter_backoff_delay.get(adapter_name)
+        if prev_delay is None:
+            delay = min(ADAPTER_INIT_BACKOFF_MAX_SECONDS, self._adapter_init_backoff_seconds)
+        else:
+            delay = min(ADAPTER_INIT_BACKOFF_MAX_SECONDS, prev_delay * 2.0)
+        self._adapter_backoff_delay[adapter_name] = delay
+        self._adapter_backoff_until[adapter_name] = now + delay
+
+    def _reset_adapter_backoff(self, adapter_name: str) -> None:
+        self._adapter_backoff_until.pop(adapter_name, None)
+        self._adapter_backoff_delay.pop(adapter_name, None)
+        self._adapter_init_failures.pop(adapter_name, None)
+
+    def _build_fallback_adapter(self) -> CgroupFallbackAdapter:
+        fallback = CgroupFallbackAdapter(
+            app_slice_dir=self.session.app_slice_dir if self.session else None,
+            proc_root=self.proc_root,
+            expected_uid=self.session.uid if self.session else None,
+            cgroup_root=self.cgroup_root,
+        )
+        fallback.connect()
+        return fallback
+
+    def _select_adapter(self, now: float) -> CompositorAdapter:
+        skipped = self._active_backoff_adapters(now)
         if self._adapter_selector is not None:
-            return self._adapter_selector(self.config, self.session)
+            if self.config.adapter != "auto" and self.config.adapter in skipped:
+                return self._build_fallback_adapter()
+            params = inspect.signature(self._adapter_selector).parameters
+            if "skip_adapters" in params:
+                candidate = self._adapter_selector(self.config, self.session, skip_adapters=skipped)
+            else:
+                candidate = self._adapter_selector(self.config, self.session)
+            if candidate is None:
+                if self.config.adapter != "auto":
+                    self._record_adapter_init_failure(self.config.adapter, now)
+                return self._build_fallback_adapter()
+            if candidate.name != "fallback" and candidate.name in skipped:
+                candidate.close()
+                return self._build_fallback_adapter()
+            return candidate
         return select_adapter(
             self.config,
             self.session,
             proc_root=self.proc_root,
             cgroup_root=self.cgroup_root,
+            skip_adapters=skipped,
+            on_connect_failure=lambda name: self._record_adapter_init_failure(name, now),
         )
 
     def _flush_or_clear_state(self) -> None:
-        if not self.persist_state:
+        if not self.persist_state or self._state_load_blocked:
             return
         if self.state.is_empty():
-            self.state.clear_file()
+            try:
+                self.state.clear_file()
+                self._pending_recovery_flush = False
+            except OSError:
+                pass
         else:
             try:
-                self.state.flush()
+                self.state.flush(force=self._pending_recovery_flush)
+                self._pending_recovery_flush = False
             except OSError:
                 pass
 
@@ -561,6 +725,9 @@ class QosDaemon:
                     self.adapter = None
             self.session = new_session
             self.enforcer.session_uid = new_session.uid if new_session is not None else None
+            self._adapter_backoff_until.clear()
+            self._adapter_backoff_delay.clear()
+            self._adapter_init_failures.clear()
             if self.pipewire is not None:
                 self.pipewire.close()
                 self.pipewire = None
@@ -588,13 +755,33 @@ class QosDaemon:
 
         if self.adapter is None or (self.adapter.name == "fallback" and rediscover_due):
             self._last_rediscover = now
-            candidate = self._select_adapter()
+            candidate = self._select_adapter(now)
             if self.adapter is None or candidate.name != self.adapter.name:
                 if self.adapter is not None:
                     self.adapter.close()
                 self.adapter = candidate
             else:
                 candidate.close()
+
+    def _enforce_background_slice_standalone(
+        self,
+        now: float,
+        audio_pids: frozenset[int],
+        compositor_pid: int | None = None,
+    ) -> bool:
+        """Reconcile background.slice independently of compositor snapshot acquisition."""
+        if self.session is None or not self.session.background_slice_dir:
+            return False
+        power = self.power_monitor.current(now=now)
+        capped = self.enforcer.enforce_background_slice(
+            self.session.background_slice_dir,
+            active_audio_pids=audio_pids,
+            compositor_pid=compositor_pid,
+            session_uid=self.session.uid,
+            power=power,
+        )
+        self._flush_or_clear_state()
+        return capped
 
     def _write_status(self, summary, power, audio_pids: frozenset[int], now: float, force: bool = False) -> None:
         if not self._write_status_enabled:
@@ -637,8 +824,30 @@ class QosDaemon:
 
     def step(self, now: float | None = None, force_status: bool = False) -> bool:
         t = self._clock() if now is None else now
-        if self.persist_state and not self._startup_recovered:
+        if self.persist_state and (
+            not self._startup_recovered
+            or self._state_load_blocked
+            or self._pending_recovery_flush
+        ):
             self.recover_stale_state(now=t)
+            if self._state_load_blocked or self._pending_recovery_flush:
+                self.compositor_rt.check_watchdog(now=t)
+                if not self._state_load_blocked:
+                    # R7-02: Even while recovery flush is failing (e.g. ENOSPC), execute mandatory
+                    # compositor demotion whenever a valid retained record is already in memory,
+                    # preserving updated post-restore state for the next persistence retry!
+                    self.compositor_rt.reconcile_pending_restore(
+                        active_compositor_pid=(
+                            getattr(self.adapter, "compositor_pid", None) if self.adapter is not None else None
+                        ),
+                        session_active=True,
+                        allow_unknown_active=True,
+                        now=t,
+                    )
+                    self._retry_pending_recovery_flush()
+                self._last_watchdog_check = t
+                self._last_full_step = t
+                return False
         self._ensure_session_and_adapter(t)
         if self.pipewire is not None:
             self.pipewire.poll_read(now=t)
@@ -646,6 +855,14 @@ class QosDaemon:
 
         if self.adapter is None:
             self.compositor_rt.check_watchdog(now=t)
+            self.compositor_rt.reconcile_pending_restore(
+                active_compositor_pid=None,
+                session_active=(self.session is not None),
+                now=t,
+            )
+            self.enforcer.retry_pending_restores()
+            self._enforce_background_slice_standalone(t, audio_pids)
+            self._flush_or_clear_state()
             self._last_watchdog_check = t
             self._last_full_step = t
             return False
@@ -655,12 +872,28 @@ class QosDaemon:
         # compositor IPC queries never feed a stale pre-snapshot timestamp to the watchdog.
         t_snap = self._clock() if now is None else now
         if snap is None:
-            # ALWAYS check the compositor RT runaway watchdog BEFORE returning or tearing down:
-            # a hung RT compositor stops answering IPC right when the watchdog must demote it.
+            # ALWAYS check the compositor RT runaway watchdog FIRST (so a runaway compositor is
+            # permanently recorded in demoted_sessions for the session), then retry mandatory
+            # compositor restoration (R6-02).
             self.compositor_rt.check_watchdog(now=t_snap)
+            self.compositor_rt.reconcile_pending_restore(
+                active_compositor_pid=getattr(self.adapter, "compositor_pid", None),
+                session_active=(self.session is not None),
+                allow_unknown_active=self.adapter.is_waiting_for_initial_snapshot(),
+                now=t_snap,
+            )
             if self.adapter.is_waiting_for_initial_snapshot():
+                self.enforcer.retry_pending_restores()
+                self._enforce_background_slice_standalone(
+                    t_snap,
+                    audio_pids,
+                    compositor_pid=getattr(self.adapter, "compositor_pid", None),
+                )
+                self._flush_or_clear_state()
                 self._last_full_step = t_snap
                 return False
+            timed_out_init = not self.adapter.had_initial_snapshot()
+            failed_name = self.adapter.name
             self.enforcer.restore_all()
             self.compositor_rt.restore()
             self._flush_or_clear_state()
@@ -668,14 +901,27 @@ class QosDaemon:
                 self.adapter.close()
                 self.adapter = None
                 self._last_rediscover = 0.0
+                if timed_out_init:
+                    self._record_adapter_init_failure(failed_name, t_snap)
+                    if self.session is not None:
+                        self._last_rediscover = t_snap
+                        self.adapter = self._select_adapter(t_snap)
+            self._enforce_background_slice_standalone(t_snap, audio_pids)
             self._last_watchdog_check = t_snap
             self._last_full_step = t_snap
             return False
 
+        self._reset_adapter_backoff(self.adapter.name)
+
         power = self.power_monitor.current(now=t_snap)
 
-        # Compositor RT promotion + runaway watchdog.
+        # Mandatory compositor restoration retry + RT promotion + runaway watchdog (R6-02).
         interactive_active = bool(snap.focused_pid or snap.active_cgroups)
+        self.compositor_rt.reconcile_pending_restore(
+            active_compositor_pid=snap.compositor_pid,
+            session_active=True,
+            now=t_snap,
+        )
         self.compositor_rt.ensure_promoted(snap.compositor_pid, power, active=interactive_active, now=t_snap)
         self.compositor_rt.check_watchdog(now=t_snap)
 
@@ -690,11 +936,7 @@ class QosDaemon:
             session_uid=eff_uid,
         )
 
-        if self.persist_state:
-            try:
-                self.state.flush()
-            except OSError:
-                pass
+        self._flush_or_clear_state()
 
         self._last_watchdog_check = t_snap
         self._last_full_step = t_snap
@@ -703,7 +945,7 @@ class QosDaemon:
 
     def shutdown(self) -> None:
         try:
-            self.enforcer.restore_all()
+            self.enforcer.restore_all(handoff=True)
         finally:
             try:
                 self.compositor_rt.restore()
@@ -714,12 +956,18 @@ class QosDaemon:
                 if self.adapter is not None:
                     self.adapter.close()
                     self.adapter = None
-                if self.persist_state:
+                if self.persist_state and not self._state_load_blocked:
+                    self.state.handoff_recent_forks()
                     if self.state.is_empty():
-                        self.state.clear_file()
+                        try:
+                            self.state.clear_file()
+                            self._pending_recovery_flush = False
+                        except OSError:
+                            pass
                     else:
                         try:
                             self.state.flush(force=True)
+                            self._pending_recovery_flush = False
                         except OSError:
                             pass
 
@@ -731,10 +979,14 @@ class QosDaemon:
             # --once never leaves an unmonitored SCHED_RR compositor and never overwrites
             # a running daemon's state.json or status.json; restore cleanly on exit.
             prev_rt = self.compositor_rt.enabled
+            prev_rt_persist = self.compositor_rt.persist_state
             prev_persist = self.persist_state
+            prev_enforcer_persist = self.enforcer.persist_state
             prev_status = self._write_status_enabled
             self.compositor_rt.enabled = False
+            self.compositor_rt.persist_state = False
             self.persist_state = False
+            self.enforcer.persist_state = False
             self._write_status_enabled = False
             try:
                 self.step(force_status=False)
@@ -742,7 +994,9 @@ class QosDaemon:
             finally:
                 self.shutdown()
                 self.compositor_rt.enabled = prev_rt
+                self.compositor_rt.persist_state = prev_rt_persist
                 self.persist_state = prev_persist
+                self.enforcer.persist_state = prev_enforcer_persist
                 self._write_status_enabled = prev_status
 
         try:
@@ -751,7 +1005,11 @@ class QosDaemon:
             self.step(force_status=True)
             while not self._stop:
                 now = self._clock()
-                rt_watchdog_active = self.compositor_rt.promoted_pid is not None
+                rt_watchdog_active = (
+                    self.compositor_rt.promoted_pid is not None
+                    or self.compositor_rt._restore_required
+                    or (self.state.compositor is not None and not self.compositor_rt.enabled)
+                )
                 reconcile_interval = (
                     REDISCOVER_INTERVAL_SECONDS if self.adapter is None else IDLE_RECONCILE_SECONDS
                 )
@@ -893,15 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config(args.config)
     if args.no_compositor_rt or args.once:
-        cfg = QosConfig(
-            compositor_rt="off",
-            memory_low=cfg.memory_low,
-            tier3_ecore_cap=cfg.tier3_ecore_cap,
-            tier3_timerslack=cfg.tier3_timerslack,
-            background_slice_ecore_cap=cfg.background_slice_ecore_cap,
-            terminal_ac_exempt=cfg.terminal_ac_exempt,
-            adapter=cfg.adapter,
-        )
+        cfg = dataclass_replace(cfg, compositor_rt="off")
 
     daemon = QosDaemon(cfg, persist_state=not args.once, write_status=not args.once)
     return daemon.run(once=args.once)

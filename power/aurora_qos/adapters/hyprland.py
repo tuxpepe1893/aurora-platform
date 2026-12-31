@@ -208,16 +208,42 @@ class HyprlandAdapter(CompositorAdapter):
             return None
 
         active_ws_ids: set[int] = set()
-        if isinstance(monitors, list):
+        monitors_valid = isinstance(monitors, list) and len(monitors) > 0
+        if monitors_valid:
             for mon in monitors:
                 if not isinstance(mon, dict):
+                    monitors_valid = False
+                    break
+                disabled = mon.get("disabled", False)
+                if not isinstance(disabled, bool):
+                    monitors_valid = False
+                    break
+                if disabled:
                     continue
                 aws = mon.get("activeWorkspace")
-                if isinstance(aws, dict) and isinstance(aws.get("id"), int):
-                    active_ws_ids.add(aws["id"])
-                sws = mon.get("specialWorkspace")
-                if isinstance(sws, dict) and isinstance(sws.get("id"), int) and sws["id"] != 0:
-                    active_ws_ids.add(sws["id"])
+                if not isinstance(aws, dict):
+                    monitors_valid = False
+                    break
+                aws_id = aws.get("id")
+                if not isinstance(aws_id, int) or isinstance(aws_id, bool):
+                    monitors_valid = False
+                    break
+                active_ws_ids.add(aws_id)
+                if "specialWorkspace" in mon and mon["specialWorkspace"] is not None:
+                    sws = mon["specialWorkspace"]
+                    if not isinstance(sws, dict):
+                        monitors_valid = False
+                        break
+                    sws_id = sws.get("id")
+                    if not isinstance(sws_id, int) or isinstance(sws_id, bool):
+                        monitors_valid = False
+                        break
+                    if sws_id != 0:
+                        active_ws_ids.add(sws_id)
+
+        # R6-20, R7-21: Never advertise visibility or demote mapped windows unless EVERY active
+        # monitor entry reports a valid canonical activeWorkspace ID.
+        visibility_reliable = monitors_valid and bool(active_ws_ids)
 
         active_addr = active.get("address") if isinstance(active, dict) else None
         focused_pid: int | None = None
@@ -227,7 +253,7 @@ class HyprlandAdapter(CompositorAdapter):
             if not isinstance(client, dict):
                 continue
             pid = client.get("pid")
-            if not isinstance(pid, int) or pid <= 0:
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 continue
             if self.expected_uid is not None and not is_pid_owned_by_uid(
                 pid, self.expected_uid, proc_root=self.proc_root
@@ -236,6 +262,7 @@ class HyprlandAdapter(CompositorAdapter):
             addr = str(client.get("address", ""))
             ws = client.get("workspace")
             ws_id = ws.get("id") if isinstance(ws, dict) else None
+            ws_id_valid = isinstance(ws_id, int) and not isinstance(ws_id, bool)
             ws_name = str(ws.get("name", "")) if isinstance(ws, dict) else ""
             pinned = bool(client.get("pinned", False))
             mapped = bool(client.get("mapped", True))
@@ -243,11 +270,13 @@ class HyprlandAdapter(CompositorAdapter):
             focused = bool(active_addr and addr == active_addr)
             if focused:
                 focused_pid = pid
-            visible = focused or (
-                mapped
-                and not hidden
-                and (pinned or (isinstance(ws_id, int) and ws_id in active_ws_ids))
-            )
+            if visibility_reliable and ws_id_valid:
+                visible = focused or (
+                    mapped and not hidden and (pinned or ws_id in active_ws_ids)
+                )
+            else:
+                # R7-21: Treat missing/malformed window workspace membership conservatively too.
+                visible = focused or (mapped and not hidden)
             app_id = str(client.get("class") or client.get("initialClass") or "").lower()
             windows.append(
                 WindowInfo(
@@ -267,7 +296,7 @@ class HyprlandAdapter(CompositorAdapter):
             compositor_pid=self.compositor_pid,
             compositor_name="Hyprland",
             windows=tuple(windows),
-            has_visibility=True,
+            has_visibility=visibility_reliable,
             focused_pid=focused_pid,
             timestamp=time.monotonic(),
         )

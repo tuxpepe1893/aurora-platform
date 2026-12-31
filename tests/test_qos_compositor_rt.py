@@ -1,6 +1,7 @@
 import errno
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ from aurora_qos.compositor_rt import (
 from aurora_qos.config import QosConfig
 from aurora_qos.daemon import QosDaemon, UserSession, discover_user_session
 from aurora_qos.power import PowerMonitor, PowerState
-from aurora_qos.state import StateStore
+from aurora_qos.state import StateStore, recover_state
 from aurora_qos.syscalls import (
     SCHED_BATCH,
     SCHED_FIFO,
@@ -42,13 +43,23 @@ class FakeSyscalls(SyscallOps):
         self.set_calls: list[tuple[int, SchedAttr]] = []
         self.fail_tids: set[int] = set()
 
-    def init_thread(self, tid: int, policy: int = SCHED_NORMAL, nice: int = 0, prio: int = 0):
+    def init_thread(
+        self,
+        tid: int,
+        policy: int = SCHED_NORMAL,
+        nice: int = 0,
+        prio: int = 0,
+        umin: int = 0,
+        umax: int = 1024,
+        flags: int = 0,
+    ):
         a = SchedAttr()
         a.sched_policy = policy
         a.sched_nice = nice
         a.sched_priority = prio
-        a.sched_util_min = 0
-        a.sched_util_max = 1024
+        a.sched_flags = flags
+        a.sched_util_min = umin
+        a.sched_util_max = umax
         self.attrs[tid] = a
 
     def sched_getattr(self, tid: int) -> SchedAttr:
@@ -61,11 +72,25 @@ class FakeSyscalls(SyscallOps):
             raise OSError(errno.EAGAIN, "Temporary failure")
         if tid not in self.attrs:
             raise OSError(errno.ESRCH, "No such process")
-        cur = attr.clone()
-        if cur.sched_util_min == UCLAMP_RESET:
-            cur.sched_util_min = 0
-        if cur.sched_util_max == UCLAMP_RESET:
-            cur.sched_util_max = 1024
+        from aurora_qos.syscalls import (
+            SCHED_FLAG_KEEP_PARAMS,
+            SCHED_FLAG_KEEP_POLICY,
+            SCHED_FLAG_RESET_ON_FORK,
+            SCHED_FLAG_UTIL_CLAMP_MAX,
+            SCHED_FLAG_UTIL_CLAMP_MIN,
+        )
+
+        cur = self.attrs[tid].clone()
+        if not (attr.sched_flags & SCHED_FLAG_KEEP_POLICY):
+            cur.sched_policy = attr.sched_policy
+            cur.sched_flags = attr.sched_flags
+        if not (attr.sched_flags & SCHED_FLAG_KEEP_PARAMS):
+            cur.sched_nice = attr.sched_nice
+            cur.sched_priority = attr.sched_priority
+        if attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN:
+            cur.sched_util_min = 0 if attr.sched_util_min == UCLAMP_RESET else attr.sched_util_min
+        if attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX:
+            cur.sched_util_max = 1024 if attr.sched_util_max == UCLAMP_RESET else attr.sched_util_max
         self.attrs[tid] = cur
         self.set_calls.append((tid, attr.clone()))
 
@@ -116,7 +141,22 @@ class CompositorRTTests(unittest.TestCase):
 
     def _mock_root_stat(self, mode=0o100755, uid=0):
         st = os.stat_result((mode, 1, 1, 1, uid, 0, 1024, 0, 0, 0))
-        return mock.patch("aurora_qos.compositor_rt.os.stat", return_value=st)
+        real_stat = os.stat
+
+        def _fake_stat(path, *args, **kwargs):
+            s = str(path)
+            if (
+                s.endswith("/exe")
+                or s.startswith("/usr/bin/")
+                or s.startswith("/bin/")
+                or s.startswith("/run/current-system/sw/bin/")
+                or s.startswith("/nix/store/")
+                or s == "/tmp/Hyprland"
+            ):
+                return st
+            return real_stat(path, *args, **kwargs)
+
+        return mock.patch("aurora_qos.compositor_rt.os.stat", side_effect=_fake_stat)
 
     def _manager(self, enabled=True):
         return CompositorRTManager(
@@ -354,6 +394,87 @@ class CompositorRTTests(unittest.TestCase):
         self.assertIsNone(self.state.compositor)
         self.assertEqual(self.syscalls.attrs[pid].sched_policy, SCHED_NORMAL)
 
+    def test_codex_r3_02_compositor_rt_persistence_gating_indeterminate_stat_and_no_overwrite(self):
+        """R3-02: Persist before SCHED_RR, retain on EIO starttime reads, never overwrite unresolved record."""
+        import builtins
+
+        pid1 = 808
+        pid2 = 809
+        self._make_compositor_proc(pid1, "/usr/bin/Hyprland", starttime=8801, schedstat_ns=1_000_000_000)
+        self._make_compositor_proc(pid2, "/usr/bin/Hyprland", starttime=8802, schedstat_ns=1_000_000_000)
+        self.syscalls.init_thread(pid1, policy=SCHED_NORMAL)
+        self.syscalls.init_thread(pid2, policy=SCHED_NORMAL)
+        mgr = self._manager()
+
+        # 1. Failed StateStore.flush() (ENOSPC) MUST block SCHED_RR promotion completely!
+        with self._mock_root_stat(), mock.patch.object(
+            self.state, "flush", side_effect=OSError(errno.ENOSPC, "No space left on device")
+        ):
+            ok = mgr.ensure_promoted(pid1, PowerState("balanced", on_ac=True), active=True, now=10.0)
+        self.assertFalse(ok)
+        self.assertEqual(self.syscalls.set_calls, [])
+        self.assertIsNone(mgr.promoted_pid)
+        self.assertIsNone(self.state.compositor)
+        self.assertEqual(self.syscalls.attrs[pid1].sched_policy, SCHED_NORMAL)
+
+        # 2. Succeeding promotion MUST persist state.json IMMEDIATELY before SCHED_RR!
+        with self._mock_root_stat():
+            ok = mgr.ensure_promoted(pid1, PowerState("balanced", on_ac=True), active=True, now=11.0)
+        self.assertTrue(ok)
+        self.assertEqual(mgr.promoted_pid, pid1)
+        self.assertEqual(self.syscalls.attrs[pid1].sched_policy, SCHED_RR)
+        self.assertTrue(self.state_path.exists())
+        disk_store = StateStore(str(self.state_path))
+        self.assertTrue(disk_store.load())
+        self.assertIsNotNone(disk_store.compositor)
+        self.assertEqual(disk_store.compositor["pid"], pid1)
+
+        # 3. Indeterminate EIO on /proc/<pid1>/stat MUST retain ownership across watchdog, update_uclamp, restore!
+        real_open = builtins.open
+        stat_pid1 = str(self.proc / str(pid1) / "stat")
+
+        def eio_open(path, *args, **kwargs):
+            if str(path) == stat_pid1:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=eio_open):
+            self.assertFalse(mgr.check_watchdog(now=12.0))
+            self.assertEqual(mgr.promoted_pid, pid1)
+            self.assertIsNotNone(self.state.compositor)
+
+            self.assertFalse(mgr.update_uclamp(PowerState("power-saver", on_ac=True), active=True))
+            self.assertEqual(mgr.promoted_pid, pid1)
+            self.assertIsNotNone(self.state.compositor)
+
+            self.assertFalse(mgr.restore())
+            self.assertEqual(mgr.promoted_pid, pid1)
+            self.assertIsNotNone(self.state.compositor)
+            self.assertEqual(self.syscalls.attrs[pid1].sched_policy, SCHED_RR)
+
+            # 4. A new compositor pid2 MUST NOT overwrite unresolved pid1 record!
+            with self._mock_root_stat():
+                self.assertFalse(mgr.ensure_promoted(pid2, PowerState("balanced", on_ac=True), active=True, now=13.0))
+            self.assertEqual(mgr.promoted_pid, pid1)
+            self.assertEqual(self.state.compositor["pid"], pid1)
+            self.assertEqual(self.syscalls.attrs[pid2].sched_policy, SCHED_NORMAL)
+
+        # 5. Also verify fresh manager (promoted_pid=None) with EIO during adoption blocks pid2 overwrite!
+        mgr2 = self._manager()
+        with mock.patch("builtins.open", side_effect=eio_open), self._mock_root_stat():
+            self.assertFalse(mgr2.ensure_promoted(pid2, PowerState("balanced", on_ac=True), active=True, now=14.0))
+        self.assertIsNotNone(self.state.compositor)
+        self.assertEqual(self.state.compositor["pid"], pid1)
+        self.assertEqual(self.syscalls.attrs[pid2].sched_policy, SCHED_NORMAL)
+
+        # 6. Once EIO clears, mgr2 adopts & restores pid1 cleanly, and THEN promotes pid2!
+        with self._mock_root_stat():
+            self.assertTrue(mgr2.ensure_promoted(pid2, PowerState("balanced", on_ac=True), active=True, now=15.0))
+        self.assertEqual(self.syscalls.attrs[pid1].sched_policy, SCHED_NORMAL)
+        self.assertEqual(mgr2.promoted_pid, pid2)
+        self.assertEqual(self.syscalls.attrs[pid2].sched_policy, SCHED_RR)
+        self.assertEqual(self.state.compositor["pid"], pid2)
+
 
 class _StaticPowerMonitor(PowerMonitor):
     def __init__(self, state: PowerState):
@@ -497,7 +618,7 @@ class DaemonSafetyAndRediscoveryTests(unittest.TestCase):
         self._make_proc(910, "fgapp", uid=1000, starttime=101)
         self._make_proc(911, "hiddenapp", uid=1000, starttime=102)
         self.syscalls.init_thread(910, policy=SCHED_NORMAL)
-        self.syscalls.init_thread(911, policy=SCHED_NORMAL)
+        self.syscalls.init_thread(911, policy=SCHED_NORMAL, flags=SCHED_FLAG_RESET_ON_FORK)
 
         snap_hidden = DesktopSnapshot(
             adapter="hyprland",
@@ -534,7 +655,7 @@ class DaemonSafetyAndRediscoveryTests(unittest.TestCase):
 
         session = UserSession(uid=1000, gid=1000, runtime_dir=str(self.base), app_slice_dir=None, background_slice_dir=None)
         daemon = QosDaemon(
-            QosConfig(compositor_rt="off"),
+            QosConfig(compositor_rt="off", tier3_thread_demotion="on"),
             state_path=str(self.run_dir / "state.json"),
             status_path=str(self.run_dir / "status.json"),
             cpu_root=str(self.cpu_root),
@@ -552,12 +673,14 @@ class DaemonSafetyAndRediscoveryTests(unittest.TestCase):
             self.assertTrue(daemon.step(now=3.0))
             self.assertEqual(selected_count[0], 1)
             self.assertEqual(self.syscalls.attrs[911].sched_policy, SCHED_BATCH)
+            self.assertEqual(self.syscalls.attrs[911].sched_nice, 10)
 
             # Tick 3: adapter1 returns None -> stale Tier-3 state MUST be restored and adapter cleared!
             self.assertFalse(daemon.step(now=4.0))
             self.assertTrue(adapter1.closed)
             self.assertIsNone(daemon.adapter)
             self.assertEqual(self.syscalls.attrs[911].sched_policy, SCHED_NORMAL)
+            self.assertEqual(self.syscalls.attrs[911].sched_nice, 0)
 
             # Tick 4: next tick MUST immediately rediscover restarted compositor (adapter2)!
             self.assertTrue(daemon.step(now=4.5))
@@ -950,6 +1073,953 @@ class DaemonSafetyAndRediscoveryTests(unittest.TestCase):
             self.assertIsNotNone(daemon.session.background_slice_dir)
         finally:
             daemon.shutdown()
+
+    def test_codex_r4_08_failed_recovery_persistence_never_resurrects_or_deadlocks_compositor(self):
+        """R4-08: flush_failed retains post-recovery store (no stale reload) & non-RT record never deadlocks promotion."""
+        from aurora_qos.syscalls import SCHED_FLAG_RESET_ON_FORK, SCHED_IDLE
+
+        comp_pid = 880
+        self._make_proc(
+            comp_pid,
+            "Hyprland",
+            uid=1000,
+            starttime=1880,
+            exe_target="/usr/bin/Hyprland",
+            schedstat_ns=1_000_000_000,
+        )
+        self.syscalls.init_thread(
+            comp_pid,
+            policy=SCHED_RR,
+            prio=5,
+            umin=512,
+            umax=1024,
+            flags=SCHED_FLAG_RESET_ON_FORK,
+        )
+        state_file = self.run_dir / "state-r408.json"
+
+        # Save a REAL post-promotion compositor record with written={"policy": SCHED_RR, "priority": 5, ...}.
+        orig_cfs = SchedAttr()
+        orig_cfs.sched_policy = SCHED_NORMAL
+        orig_cfs.sched_nice = 0
+        orig_cfs.sched_priority = 0
+        orig_cfs.sched_flags = 0
+        orig_cfs.sched_util_min = 0
+        orig_cfs.sched_util_max = 1024
+        pre_crash = StateStore(str(state_file))
+        pre_crash.record_compositor(
+            comp_pid,
+            comp_pid,
+            1880,
+            orig_cfs,
+            "/usr/bin/Hyprland",
+            written={
+                "policy": SCHED_RR,
+                "priority": 5,
+                "flags": SCHED_FLAG_RESET_ON_FORK,
+                "uclamp_min": 512,
+            },
+        )
+        pre_crash.flush(force=True)
+
+        snap = DesktopSnapshot(
+            adapter="hyprland",
+            compositor_pid=comp_pid,
+            compositor_name="Hyprland",
+            has_visibility=True,
+            focused_pid=None,
+            windows=(),
+        )
+        adapter = _ScriptedAdapter([snap, snap, snap])
+        session = UserSession(
+            uid=1000,
+            gid=1000,
+            runtime_dir=str(self.base),
+            app_slice_dir=None,
+            background_slice_dir=None,
+        )
+        st_root = os.stat_result((0o100755, 1, 1, 1, 0, 0, 1024, 0, 0, 0))
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            s = str(path)
+            if s.endswith("/exe") or s == "/usr/bin/Hyprland":
+                return st_root
+            return real_stat(path, *args, **kwargs)
+
+        daemon = QosDaemon(
+            QosConfig(compositor_rt="auto"),
+            state_path=str(state_file),
+            status_path=str(self.run_dir / "status-r408.json"),
+            cpu_root=str(self.cpu_root),
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            syscalls=self.syscalls,
+            power_monitor=_StaticPowerMonitor(PowerState("balanced", on_ac=True)),
+            adapter=adapter,
+            session=session,
+            persist_state=True,
+            write_status=False,
+        )
+
+        # 1. Startup recovery restores SCHED_RR -> SCHED_NORMAL, then clearing state.json fails with EIO!
+        real_unlink = os.unlink
+
+        def fail_state_unlink(path, *args, **kwargs):
+            if str(path) == str(state_file):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch("os.stat", side_effect=fake_stat), mock.patch("os.unlink", side_effect=fail_state_unlink):
+            self.assertFalse(daemon.step(now=1.0))
+            # Compositor WAS restored to CFS, exact post-recovery store is empty, stale file NOT reloaded!
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 0)
+            self.assertIsNone(daemon.state.compositor)
+            self.assertTrue(daemon._pending_recovery_flush)
+            self.assertFalse(daemon._startup_recovered)
+            self.assertTrue(state_file.exists())
+            # While EIO persists, another step() retries unlink and still blocks new acquisition!
+            self.assertFalse(daemon.step(now=2.0))
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+            self.assertIsNone(daemon.compositor_rt.promoted_pid)
+
+        # 2. Once EIO clears, step() finishes deleting stale file and promotes compositor without deadlock!
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(daemon.step(now=3.0))
+        self.assertFalse(daemon._pending_recovery_flush)
+        self.assertTrue(daemon._startup_recovered)
+        self.assertEqual(daemon.compositor_rt.promoted_pid, comp_pid)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_RR)
+        daemon.shutdown()
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+
+        # 3. Direct CompositorRTManager reconciliation of a retained NON-RT record (promoted_pid is None):
+        #    External nice=-5 MUST be preserved while daemon-written uclamp_min=512 + RESET_ON_FORK are cleared,
+        #    and promotion MUST NOT deadlock afterwards!
+        self.syscalls.init_thread(
+            comp_pid,
+            policy=SCHED_NORMAL,
+            nice=-5,
+            umin=512,
+            umax=1024,
+            flags=SCHED_FLAG_RESET_ON_FORK,
+        )
+        store_nonrt = StateStore(str(self.run_dir / "state-nonrt.json"))
+        store_nonrt.record_compositor(
+            comp_pid,
+            comp_pid,
+            1880,
+            orig_cfs,
+            "/usr/bin/Hyprland",
+            written={"policy": SCHED_RR, "priority": 5, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 512},
+        )
+        mgr = CompositorRTManager(
+            self.syscalls,
+            store_nonrt,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        # First with EPERM on sched_setattr -> retains unresolved record and blocks new promotion.
+        self.syscalls.fail_tids.add(comp_pid)
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertFalse(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=4.0))
+        self.assertIsNotNone(store_nonrt.compositor)
+        self.assertIsNone(mgr.promoted_pid)
+
+        # Clear EPERM -> restore() reconciles non-RT record independently of promoted_pid, preserving nice=-5!
+        self.syscalls.fail_tids.clear()
+        self.assertTrue(mgr.restore())
+        self.assertIsNone(store_nonrt.compositor)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_nice, -5)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 0)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_flags & SCHED_FLAG_RESET_ON_FORK, 0)
+
+        # Now promotion succeeds cleanly!
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=5.0))
+        self.assertEqual(mgr.promoted_pid, comp_pid)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_RR)
+
+        # 4. Retained record whose live policy became SCHED_IDLE (non-RT protected) STILL restores uclamp_min via KEEP_ALL!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_IDLE, nice=0, umin=512, umax=1024)
+        store_idle = StateStore(str(self.run_dir / "state-idle.json"))
+        store_idle.record_compositor(
+            comp_pid,
+            comp_pid,
+            1880,
+            orig_cfs,
+            "/usr/bin/Hyprland",
+            written={"policy": SCHED_RR, "priority": 5, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 512},
+        )
+        mgr_idle = CompositorRTManager(
+            self.syscalls,
+            store_idle,
+            enabled=True,
+            persist_state=False,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        self.assertTrue(mgr_idle.reconcile_retained_state(now=6.0))
+        self.assertIsNone(store_idle.compositor)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_IDLE)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 0)
+
+    def test_codex_r5_03_compositor_uclamp_update_persists_write_ahead_before_syscall(self):
+        """R5-03: update_uclamp() persists pending_written['uclamp_min'] BEFORE sched_setattr for crash recovery."""
+        comp_pid = 881
+        self._make_proc(
+            comp_pid,
+            "Hyprland",
+            uid=1000,
+            starttime=1881,
+            exe_target="/usr/bin/Hyprland",
+            schedstat_ns=1_000_000_000,
+        )
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=30, umax=960)
+        state_file = self.run_dir / "state-r503.json"
+        store = StateStore(str(state_file))
+        mgr = CompositorRTManager(
+            self.syscalls,
+            store,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        st_root = os.stat_result((0o100755, 1, 1, 1, 0, 0, 1024, 0, 0, 0))
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            s = str(path)
+            if s.endswith("/exe") or s == "/usr/bin/Hyprland":
+                return st_root
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=1.0))
+        store.flush(force=True)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 512)
+
+        # Capture exact on-disk state.json DURING sched_setattr (simulating crash before commit flush!).
+        crashed_disk_bytes: list[bytes] = []
+        orig_setattr = self.syscalls.sched_setattr
+
+        def capture_then_apply(tid, attr):
+            if tid == comp_pid:
+                crashed_disk_bytes.append(state_file.read_bytes())
+            return orig_setattr(tid, attr)
+
+        with mock.patch.object(self.syscalls, "sched_setattr", side_effect=capture_then_apply):
+            self.assertTrue(mgr.update_uclamp(PowerState("balanced", on_ac=False), active=True))
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 256)
+        self.assertEqual(len(crashed_disk_bytes), 1)
+
+        # Simulate crash immediately after sched_setattr applied 256 (before commit flush):
+        crash_file = self.run_dir / "state-r503-crashed.json"
+        crash_file.write_bytes(crashed_disk_bytes[0])
+        disk_check = StateStore(str(crash_file))
+        self.assertTrue(disk_check.load())
+        self.assertEqual(disk_check.compositor["written"]["uclamp_min"], 512)
+        self.assertEqual(disk_check.compositor["pending_written"]["uclamp_min"], 256)
+
+        # Recovery MUST restore BOTH SCHED_NORMAL AND uclamp_min=30 (NOT leave 256 active)!
+        res = recover_state(str(crash_file), syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self.assertTrue(res.clean)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 30)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 960)
+        self.assertFalse(crash_file.exists())
+
+    def test_codex_r5_04_compositor_restore_and_update_preserve_external_sched_and_uclamp_max(self):
+        """R5-04: Active restore() and update_uclamp() relinquish external SCHED_FIFO/uclamp_max changes."""
+        comp_pid = 882
+        self._make_proc(
+            comp_pid,
+            "Hyprland",
+            uid=1000,
+            starttime=1882,
+            exe_target="/usr/bin/Hyprland",
+            schedstat_ns=1_000_000_000,
+        )
+        st_root = os.stat_result((0o100755, 1, 1, 1, 0, 0, 1024, 0, 0, 0))
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            s = str(path)
+            if s.endswith("/exe") or s == "/usr/bin/Hyprland":
+                return st_root
+            return real_stat(path, *args, **kwargs)
+
+        # Case A: External change to SCHED_FIFO prio 4 & uclamp_max=810 -> restore() preserves them, restores uclamp_min!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=30, umax=960)
+        store_a = StateStore(str(self.run_dir / "state-r504a.json"))
+        mgr_a = CompositorRTManager(
+            self.syscalls,
+            store_a,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr_a.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=1.0))
+        self.syscalls.attrs[comp_pid].sched_policy = SCHED_FIFO
+        self.syscalls.attrs[comp_pid].sched_priority = 4
+        self.syscalls.attrs[comp_pid].sched_util_max = 810
+
+        self.assertTrue(mgr_a.restore())
+        self.assertIsNone(mgr_a.promoted_pid)
+        self.assertIsNone(store_a.compositor)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_FIFO)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_priority, 4)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 810)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 30)
+
+        # Case B: External change to SCHED_FIFO prio 4 & uclamp_max=810 -> update_uclamp() NEVER reimposes SCHED_RR!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=30, umax=960)
+        store_b = StateStore(str(self.run_dir / "state-r504b.json"))
+        mgr_b = CompositorRTManager(
+            self.syscalls,
+            store_b,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr_b.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=2.0))
+        self.syscalls.attrs[comp_pid].sched_policy = SCHED_FIFO
+        self.syscalls.attrs[comp_pid].sched_priority = 4
+        self.syscalls.attrs[comp_pid].sched_util_max = 810
+
+        self.assertFalse(mgr_b.update_uclamp(PowerState("balanced", on_ac=False), active=True))
+        self.assertIsNone(mgr_b.promoted_pid)
+        self.assertIsNone(store_b.compositor)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_FIFO)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_priority, 4)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 810)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 30)
+
+        # Case C: External change to SCHED_FIFO prio 4, uclamp_max=810, AND uclamp_min=400 -> restore() makes ZERO syscalls!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=30, umax=960)
+        store_c = StateStore(str(self.run_dir / "state-r504c.json"))
+        mgr_c = CompositorRTManager(
+            self.syscalls,
+            store_c,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr_c.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=3.0))
+        self.syscalls.attrs[comp_pid].sched_policy = SCHED_FIFO
+        self.syscalls.attrs[comp_pid].sched_priority = 4
+        self.syscalls.attrs[comp_pid].sched_util_max = 810
+        self.syscalls.attrs[comp_pid].sched_util_min = 400
+        calls_before = len(self.syscalls.set_calls)
+
+        self.assertTrue(mgr_c.restore())
+        self.assertEqual(len(self.syscalls.set_calls), calls_before)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_FIFO)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 400)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 810)
+
+    def test_codex_r6_01_compositor_crash_recovery_clamps_and_einval_sched_only_fallback(self):
+        """R6-01: Crash recovery validates (uclamp_min, uclamp_max) and falls back to sched-only on EINVAL."""
+        from aurora_qos.syscalls import SCHED_FLAG_UTIL_CLAMP_MAX
+
+        class _KernelValidatingSyscalls(FakeSyscalls):
+            def sched_setattr(self, tid: int, attr: SchedAttr) -> None:
+                if tid in self.attrs:
+                    cur = self.attrs[tid]
+                    eff_min = (
+                        (0 if attr.sched_util_min == UCLAMP_RESET else attr.sched_util_min)
+                        if (attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN)
+                        else cur.sched_util_min
+                    )
+                    eff_max = (
+                        (1024 if attr.sched_util_max == UCLAMP_RESET else attr.sched_util_max)
+                        if (attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX)
+                        else cur.sched_util_max
+                    )
+                    if eff_min > eff_max:
+                        raise OSError(errno.EINVAL, "uclamp_min > uclamp_max")
+                return super().sched_setattr(tid, attr)
+
+        comp_pid = 890
+        self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1890, exe_target="/usr/bin/Hyprland")
+        vsys = _KernelValidatingSyscalls()
+
+        # Case A: orig uclamp_min=400, battery promoted to SCHED_RR/5 with uclamp_min=256,
+        # compositor lowers unowned uclamp_max=300 -> recover_state() constrains uclamp_min=300 & demotes to CFS!
+        vsys.init_thread(comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=256, umax=300, flags=SCHED_FLAG_RESET_ON_FORK)
+        sf_a = self.run_dir / "state-r601a.json"
+        st_a = StateStore(str(sf_a))
+        st_a.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1890,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": 400,
+            "uclamp_max": 1024,
+            "exe": "/usr/bin/Hyprland",
+            "owned": ["sched", "uclamp_min"],
+            "written": {"policy": SCHED_RR, "priority": COMPOSITOR_RT_PRIORITY, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 256},
+        }
+        st_a.dirty = True
+        st_a.flush(force=True)
+        res_a = recover_state(str(sf_a), syscalls=vsys, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self.assertTrue(res_a.clean)
+        self.assertEqual(vsys.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(vsys.attrs[comp_pid].sched_priority, 0)
+        self.assertEqual(vsys.attrs[comp_pid].sched_util_min, 300)
+        self.assertEqual(vsys.attrs[comp_pid].sched_util_max, 300)
+        self.assertFalse(sf_a.exists())
+
+        # Case B: Concurrent EINVAL on clamp restore -> MUST immediately retry scheduler-only restoration
+        # so compositor is NEVER left stuck in SCHED_RR/5, while retaining ONLY unresolved clamp ownership!
+        vsys.init_thread(comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=256, umax=500, flags=SCHED_FLAG_RESET_ON_FORK)
+        sf_b = self.run_dir / "state-r601b.json"
+        st_b = StateStore(str(sf_b))
+        st_b.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1890,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": 400,
+            "uclamp_max": 1024,
+            "exe": "/usr/bin/Hyprland",
+            "owned": ["sched", "uclamp_min"],
+            "written": {"policy": SCHED_RR, "priority": COMPOSITOR_RT_PRIORITY, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 256},
+        }
+        st_b.dirty = True
+        st_b.flush(force=True)
+        orig_set = vsys.sched_setattr
+
+        def einval_on_clamp(tid, attr):
+            if tid == comp_pid and (attr.sched_flags & (SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX)):
+                raise OSError(errno.EINVAL, "Concurrent clamp constraint")
+            return orig_set(tid, attr)
+
+        with mock.patch.object(vsys, "sched_setattr", side_effect=einval_on_clamp):
+            res_b = recover_state(str(sf_b), syscalls=vsys, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self.assertFalse(res_b.clean)
+        self.assertEqual(vsys.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(vsys.attrs[comp_pid].sched_priority, 0)
+        self.assertIsNotNone(res_b.retained_store.compositor)
+        self.assertEqual(res_b.retained_store.compositor["owned"], ["uclamp_min"])
+
+    def test_codex_r6_02_disabled_compositor_rt_retried_across_steps_without_session_or_pid(self):
+        """R6-02: Disabled compositor_rt retries mandatory demotion on every step even with no session or pid=None."""
+        comp_pid = 891
+        self._make_proc(
+            comp_pid,
+            "Hyprland",
+            uid=1000,
+            starttime=1891,
+            exe_target="/usr/bin/Hyprland",
+            schedstat_ns=1_000_000_000,
+        )
+        self.syscalls.init_thread(
+            comp_pid,
+            policy=SCHED_RR,
+            prio=COMPOSITOR_RT_PRIORITY,
+            umin=512,
+            umax=1024,
+            flags=SCHED_FLAG_RESET_ON_FORK,
+        )
+        state_file = self.run_dir / "state-r602.json"
+        st = StateStore(str(state_file))
+        st.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1891,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": 0,
+            "uclamp_max": 1024,
+            "exe": "/usr/bin/Hyprland",
+            "owned": ["sched", "uclamp_min"],
+            "written": {"policy": SCHED_RR, "priority": COMPOSITOR_RT_PRIORITY, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 512},
+        }
+        st.dirty = True
+        st.flush(force=True)
+
+        class _NoPidFallbackAdapter(CompositorAdapter):
+            name = "fallback"
+            has_visibility = False
+            def connect(self) -> bool: return True
+            def poll_events(self, timeout: float = 0.0) -> bool: return False
+            def snapshot(self) -> DesktopSnapshot:
+                return DesktopSnapshot(adapter="fallback", compositor_pid=None, compositor_name="", windows=(), has_visibility=False)
+            def close(self) -> None: pass
+
+        # Transient EPERM during startup recovery -> daemon adopts compositor with compositor_rt="off".
+        self.syscalls.fail_tids.add(comp_pid)
+        daemon = QosDaemon(
+            QosConfig(compositor_rt="off"),
+            state_path=str(state_file),
+            status_path=str(self.run_dir / "status-r602.json"),
+            cpu_root=str(self.cpu_root),
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            syscalls=self.syscalls,
+            power_monitor=PowerMonitor(profile_reader=lambda: "balanced", ac_reader=lambda: True),
+            adapter=_NoPidFallbackAdapter(),
+            session=UserSession(1000, 1000, str(self.base), None, None),
+            persist_state=True,
+            write_status=False,
+        )
+        daemon.step(now=1.0)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_RR)
+        self.assertEqual(daemon.compositor_rt.promoted_pid, comp_pid)
+
+        # Clear transient failure -> next step MUST immediately demote compositor even with compositor_pid=None!
+        self.syscalls.fail_tids.clear()
+        daemon.step(now=2.0)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 0)
+        self.assertIsNone(daemon.compositor_rt.promoted_pid)
+        self.assertIsNone(daemon.state.compositor)
+        self.assertFalse(state_file.exists())
+
+    def test_codex_r6_03_legacy_compositor_recovery_and_adoption_conservative_signature(self):
+        """R6-03: Legacy compositor records require SCHED_RR/5, known uclamp_min target, and NEVER restore uclamp_max."""
+        comp_pid = 892
+        self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1892, exe_target="/usr/bin/Hyprland")
+        legacy_comp = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1892,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": 0,
+            "uclamp_max": 960,
+            "exe": "/usr/bin/Hyprland",
+        }
+
+        # Case A: External SCHED_FIFO/4 with (400, 810) -> recover_state() AND adoption MUST preserve ALL of them!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_FIFO, prio=4, umin=400, umax=810)
+        sf_a = self.run_dir / "state-r603a.json"
+        st_a = StateStore(str(sf_a))
+        st_a.compositor = dict(legacy_comp)
+        st_a.dirty = True
+        st_a.flush(force=True)
+        res_a = recover_state(str(sf_a), syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self.assertTrue(res_a.clean)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_FIFO)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_priority, 4)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 400)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 810)
+
+        # Adoption via reconcile_retained_state() MUST NOT adopt external SCHED_FIFO/4!
+        st_adopt = StateStore(str(self.run_dir / "state-r603-adopt.json"))
+        st_adopt.compositor = dict(legacy_comp)
+        mgr = CompositorRTManager(
+            self.syscalls,
+            st_adopt,
+            enabled=True,
+            persist_state=False,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        self.assertTrue(mgr.reconcile_retained_state(now=1.0))
+        self.assertIsNone(mgr.promoted_pid)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_FIFO)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 400)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 810)
+
+        # Case B: True legacy Aurora SCHED_RR/5 + uclamp_min=512 + custom uclamp_max=810 -> demotes to CFS & uclamp_min=0
+        # while NEVER touching uclamp_max=810!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=512, umax=810, flags=SCHED_FLAG_RESET_ON_FORK)
+        sf_b = self.run_dir / "state-r603b.json"
+        st_b = StateStore(str(sf_b))
+        st_b.compositor = dict(legacy_comp)
+        st_b.dirty = True
+        st_b.flush(force=True)
+        res_b = recover_state(str(sf_b), syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self.assertTrue(res_b.clean)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 0)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_max, 810)
+
+    def test_codex_r6_13_active_compositor_ownership_relinquished_before_fast_path(self):
+        """R6-13: Live inspection runs before unchanged-desired fast path; relinquished uclamp/sched never re-imposed."""
+        comp_pid = 893
+        self._make_proc(
+            comp_pid,
+            "Hyprland",
+            uid=1000,
+            starttime=1893,
+            exe_target="/usr/bin/Hyprland",
+            schedstat_ns=1_000_000_000,
+        )
+        st_root = os.stat_result((0o100755, 1, 1, 1, 0, 0, 1024, 0, 0, 0))
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            s = str(path)
+            if s.endswith("/exe") or s == "/usr/bin/Hyprland":
+                return st_root
+            return real_stat(path, *args, **kwargs)
+
+        # Case A: Independent uclamp_min change prunes persisted ownership even when desired is unchanged (AC active=512)!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=30, umax=960)
+        store_a = StateStore(str(self.run_dir / "state-r613a.json"))
+        mgr_a = CompositorRTManager(
+            self.syscalls,
+            store_a,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr_a.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=1.0))
+        # Compositor changes uclamp_min to 400; calling update_uclamp with SAME AC power (desired=512) MUST inspect & prune!
+        self.syscalls.attrs[comp_pid].sched_util_min = 400
+        self.assertFalse(mgr_a.update_uclamp(PowerState("balanced", on_ac=True), active=True))
+        self.assertNotIn("uclamp_min", store_a.compositor.get("owned", []))
+        self.assertNotIn("uclamp_min", store_a.compositor.get("written", {}))
+        # Later compositor itself picks 512 (matching old target!) -> battery update & restore MUST leave 512 untouched!
+        self.syscalls.attrs[comp_pid].sched_util_min = 512
+        self.assertFalse(mgr_a.update_uclamp(PowerState("balanced", on_ac=False), active=True))
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 512)
+        self.assertTrue(mgr_a.restore())
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 512)
+
+        # Case B: External transition back to SCHED_NORMAL with unchanged desired=512 is immediately detected AND
+        # blocks automatic re-promotion on subsequent ensure_promoted() until reset_eligibility()!
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=30, umax=960)
+        store_b = StateStore(str(self.run_dir / "state-r613b.json"))
+        mgr_b = CompositorRTManager(
+            self.syscalls,
+            store_b,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr_b.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=2.0))
+            self.syscalls.attrs[comp_pid].sched_policy = SCHED_NORMAL
+            self.syscalls.attrs[comp_pid].sched_priority = 0
+            # Same power state (desired == 512) -> MUST detect external policy change & relinquish!
+            self.assertFalse(mgr_b.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=3.0))
+            self.assertIsNone(mgr_b.promoted_pid)
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 30)
+            # Subsequent pass MUST NOT auto re-promote this generation!
+            self.assertFalse(mgr_b.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=4.0))
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+
+    def test_codex_r7_01_compositor_generation_change_during_flush_aborts_promotion(self):
+        """R7-01 (compositor): Replacing compositor generation 1234->1235 during persistence flush aborts RT promotion."""
+        comp_pid = 895
+        self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1234, exe_target="/usr/bin/Hyprland", schedstat_ns=0)
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=0, umax=1024)
+        real_stat = os.stat
+        exe_link = str(self.proc / str(comp_pid) / "exe")
+
+        def fake_stat(path, *a, **kw):
+            if str(path) in (exe_link, "/usr/bin/Hyprland"):
+                return os.stat_result((stat.S_IFREG | 0o755, 7701, 1, 1, 0, 0, 100, 0, 0, 0))
+            return real_stat(path, *a, **kw)
+
+        store = StateStore(str(self.run_dir / "state-r701.json"))
+        mgr = CompositorRTManager(
+            self.syscalls,
+            store,
+            enabled=True,
+            persist_state=True,
+            proc_root=str(self.proc),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            cpu_root=str(self.cpu_root),
+        )
+        orig_flush = store.flush
+        replaced = [False]
+
+        def flush_and_replace_gen(force: bool = False):
+            res = orig_flush(force=force)
+            if not replaced[0]:
+                replaced[0] = True
+                # Compositor exits and PID is reused with new generation starttime=1235 DURING flush!
+                self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1235, exe_target="/usr/bin/Hyprland", schedstat_ns=0)
+            return res
+
+        with mock.patch("os.stat", side_effect=fake_stat), mock.patch.object(store, "flush", side_effect=flush_and_replace_gen):
+            self.assertFalse(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=1.0))
+
+        # Replacement generation 1235 MUST NOT have been promoted to SCHED_RR/5!
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertIsNone(mgr.promoted_pid)
+        self.assertIsNone(store.compositor)
+
+    def test_codex_r7_02_pending_recovery_flush_does_not_block_mandatory_rt_demotion(self):
+        """R7-02: Under compositor_rt=off + ENOSPC flush failure, step() and watchdog ticks still demote RR/5."""
+        comp_pid = 896
+        self._make_proc(
+            comp_pid, "Hyprland", uid=1000, starttime=1896, exe_target="/usr/bin/Hyprland", schedstat_ns=1_000_000_000
+        )
+        self.syscalls.init_thread(
+            comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=512, umax=1024, flags=SCHED_FLAG_RESET_ON_FORK
+        )
+        state_file = self.run_dir / "state-r702.json"
+        st = StateStore(str(state_file))
+        st.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1896,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": 0,
+            "uclamp_max": 1024,
+            "exe": "/usr/bin/Hyprland",
+            "owned": ["sched", "uclamp_min"],
+            "written": {"policy": SCHED_RR, "priority": COMPOSITOR_RT_PRIORITY, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 512},
+        }
+        st.dirty = True
+        st.flush(force=True)
+
+        daemon = QosDaemon(
+            QosConfig(compositor_rt="off"),
+            state_path=str(state_file),
+            status_path=str(self.run_dir / "status-r702.json"),
+            cpu_root=str(self.cpu_root),
+            proc_root=str(self.proc),
+            cgroup_root=str(self.cg),
+            drm_root=str(self.drm),
+            proc_sys_kernel=str(self.sysctl),
+            debug_sched=str(self.debug_sched),
+            syscalls=self.syscalls,
+            session_discoverer=lambda: None,
+            persist_state=True,
+            write_status=False,
+        )
+
+        # Initial step: BOTH sched_setattr fails (EPERM) AND state persistence fails (ENOSPC)!
+        self.syscalls.fail_tids.add(comp_pid)
+        with mock.patch("aurora_qos.state._atomic_write_json", side_effect=OSError(errno.ENOSPC, "No space left")):
+            self.assertFalse(daemon.step(now=1.0))
+        self.assertTrue(daemon._pending_recovery_flush)
+        self.assertFalse(daemon._state_load_blocked)
+        self.assertTrue(daemon.compositor_rt._restore_required)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_RR)
+
+        # Permit scheduler writes while KEEPING disk persistence failing (ENOSPC)!
+        self.syscalls.fail_tids.clear()
+        with mock.patch("aurora_qos.state._atomic_write_json", side_effect=OSError(errno.ENOSPC, "No space left")), \
+             mock.patch("os.unlink", side_effect=OSError(errno.ENOSPC, "No space left")):
+            self.assertFalse(daemon.step(now=2.0))
+        # Compositor MUST ALREADY be demoted back to SCHED_NORMAL/0 despite ENOSPC!
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_priority, 0)
+        self.assertIsNone(daemon.state.compositor)
+        self.assertTrue(daemon._pending_recovery_flush)
+
+        # Watchdog-only tick ALSO retries _restore_required independently!
+        self.syscalls.init_thread(
+            comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=512, umax=1024, flags=SCHED_FLAG_RESET_ON_FORK
+        )
+        daemon.state.compositor = dict(st.compositor)
+        daemon.compositor_rt.promoted_pid = comp_pid
+        daemon.compositor_rt.promoted_starttime = 1896
+        daemon.compositor_rt._restore_required = True
+        self.assertTrue(daemon.compositor_rt.check_watchdog(now=3.0))
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+
+    def test_codex_r7_03_invalid_clamp_metadata_never_strands_owned_rt_compositor(self):
+        """R7-03: Valid scheduler baseline + invalid/missing uclamp_min still demotes RR/5 & retains malformed clamp."""
+        comp_pid = 897
+        self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1897, exe_target="/usr/bin/Hyprland")
+        self.syscalls.init_thread(
+            comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=512, umax=1024, flags=SCHED_FLAG_RESET_ON_FORK
+        )
+        sf = self.run_dir / "state-r703.json"
+        st = StateStore(str(sf))
+        st.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1897,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": "corrupt",  # invalid original clamp baseline!
+            "uclamp_max": 1024,
+            "exe": "/usr/bin/Hyprland",
+            "owned": ["sched", "uclamp_min"],
+            "written": {"policy": SCHED_RR, "priority": COMPOSITOR_RT_PRIORITY, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 512},
+        }
+        st.dirty = True
+        st.flush(force=True)
+
+        # 1. Crash recovery MUST demote out of SCHED_RR/5, drop sched ownership, and retain malformed uclamp_min!
+        res = recover_state(str(sf), syscalls=self.syscalls, proc_root=str(self.proc), cgroup_root=str(self.cg))
+        self.assertFalse(res.clean)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_priority, 0)
+        self.assertIsNotNone(res.retained_store.compositor)
+        self.assertEqual(res.retained_store.compositor["owned"], ["uclamp_min"])
+
+        # 2. Live CompositorRTManager.restore() MUST also demote RR/5 & clear promoted_pid!
+        self.syscalls.init_thread(
+            comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=512, umax=1024, flags=SCHED_FLAG_RESET_ON_FORK
+        )
+        st2 = StateStore(str(self.run_dir / "state-r703b.json"))
+        st2.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1897,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_max": 1024,  # uclamp_min completely missing!
+            "exe": "/usr/bin/Hyprland",
+            "owned": ["sched", "uclamp_min"],
+            "written": {"policy": SCHED_RR, "priority": COMPOSITOR_RT_PRIORITY, "flags": SCHED_FLAG_RESET_ON_FORK, "uclamp_min": 512},
+        }
+        mgr = CompositorRTManager(
+            self.syscalls, st2, enabled=False, persist_state=True, proc_root=str(self.proc),
+            drm_root=str(self.drm), proc_sys_kernel=str(self.sysctl), debug_sched=str(self.debug_sched), cpu_root=str(self.cpu_root),
+        )
+        self.assertFalse(mgr.reconcile_retained_state(now=1.0))
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertIsNone(mgr.promoted_pid)
+        self.assertEqual(st2.compositor["owned"], ["uclamp_min"])
+
+    def test_codex_r7_13_legacy_rt_adoption_preserves_unknown_live_uclamp_min(self):
+        """R7-13: Legacy RT adoption materializes explicit sched ownership & disables clamp updates for unknown uclamp_min=400."""
+        comp_pid = 898
+        self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1898, exe_target="/usr/bin/Hyprland", schedstat_ns=0)
+        # Live compositor runs Aurora SCHED_RR/5, but with independent uclamp_min=400 (NOT in {512, 256, 0})!
+        self.syscalls.init_thread(
+            comp_pid, policy=SCHED_RR, prio=COMPOSITOR_RT_PRIORITY, umin=400, umax=1024, flags=SCHED_FLAG_RESET_ON_FORK
+        )
+        st = StateStore(str(self.run_dir / "state-r713.json"))
+        # Legacy record: no 'owned', no 'written'.
+        st.compositor = {
+            "pid": comp_pid,
+            "tid": comp_pid,
+            "starttime": 1898,
+            "policy": SCHED_NORMAL,
+            "nice": 0,
+            "priority": 0,
+            "flags": 0,
+            "uclamp_min": 0,
+            "uclamp_max": 1024,
+            "exe": "/usr/bin/Hyprland",
+        }
+        mgr = CompositorRTManager(
+            self.syscalls, st, enabled=True, persist_state=True, proc_root=str(self.proc),
+            drm_root=str(self.drm), proc_sys_kernel=str(self.sysctl), debug_sched=str(self.debug_sched), cpu_root=str(self.cpu_root),
+        )
+        self.assertTrue(mgr.reconcile_retained_state(now=1.0))
+        self.assertEqual(mgr.promoted_pid, comp_pid)
+        self.assertEqual(st.compositor["owned"], ["sched"])
+        self.assertNotIn("uclamp_min", st.compositor["written"])
+
+        # Subsequent update_uclamp(AC active -> wants 512) MUST NOT overwrite independent 400!
+        self.assertFalse(mgr.update_uclamp(PowerState("balanced", on_ac=True), active=True))
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 400)
+
+        # Restoration demotes SCHED_RR/5 -> SCHED_NORMAL/0 while preserving uclamp_min=400!
+        self.assertTrue(mgr.restore())
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+        self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 400)
+
+    def test_codex_r7_14_active_restore_records_external_demotion_across_missing_pid_snapshot(self):
+        """R7-14: External switch to NORMAL + missing-PID snapshot + reappearance NEVER re-promotes compositor."""
+        comp_pid = 899
+        self._make_proc(comp_pid, "Hyprland", uid=1000, starttime=1899, exe_target="/usr/bin/Hyprland", schedstat_ns=0)
+        self.syscalls.init_thread(comp_pid, policy=SCHED_NORMAL, nice=0, umin=0, umax=1024)
+        real_stat = os.stat
+        exe_link = str(self.proc / str(comp_pid) / "exe")
+
+        def fake_stat(path, *a, **kw):
+            if str(path) in (exe_link, "/usr/bin/Hyprland"):
+                return os.stat_result((stat.S_IFREG | 0o755, 7702, 1, 1, 0, 0, 100, 0, 0, 0))
+            return real_stat(path, *a, **kw)
+
+        st = StateStore(str(self.run_dir / "state-r714.json"))
+        mgr = CompositorRTManager(
+            self.syscalls, st, enabled=True, persist_state=True, proc_root=str(self.proc),
+            drm_root=str(self.drm), proc_sys_kernel=str(self.sysctl), debug_sched=str(self.debug_sched), cpu_root=str(self.cpu_root),
+        )
+        with mock.patch("os.stat", side_effect=fake_stat):
+            self.assertTrue(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=1.0))
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_RR)
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 512)
+
+            # Compositor independently switches to SCHED_NORMAL (keeping uclamp_min=512 -> tests BOTH restore_sched=False AND restore_umin=True!).
+            self.syscalls.attrs[comp_pid].sched_policy = SCHED_NORMAL
+            self.syscalls.attrs[comp_pid].sched_priority = 0
+
+            # Missing-PID snapshot triggers active restore():
+            self.assertTrue(mgr.reconcile_pending_restore(active_compositor_pid=None, session_active=True, now=2.0))
+            self.assertIsNone(mgr.promoted_pid)
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_util_min, 0)
+            self.assertIn((comp_pid, 1899), mgr._external_sched_sessions)
+
+            # Next snapshot reporting same generation MUST NOT re-promote it back to RR/5!
+            self.assertFalse(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=3.0))
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_NORMAL)
+
+            # Explicit reset_eligibility() re-enables promotion!
+            mgr.reset_eligibility(comp_pid)
+            self.assertTrue(mgr.ensure_promoted(comp_pid, PowerState("balanced", on_ac=True), active=True, now=4.0))
+            self.assertEqual(self.syscalls.attrs[comp_pid].sched_policy, SCHED_RR)
 
 
 if __name__ == "__main__":

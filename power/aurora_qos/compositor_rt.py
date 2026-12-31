@@ -28,14 +28,38 @@ import time
 from typing import Callable
 
 from .power import PowerState
-from .state import StateStore, build_restore_sched_attr, read_proc_starttime
+from .state import (
+    LEGACY_COMPOSITOR_UCLAMP_MINS,
+    OWNED_SCHED,
+    OWNED_UCLAMP,
+    OWNED_UCLAMP_MIN,
+    PROC_STATUS_ERROR,
+    PROC_STATUS_GONE,
+    PROC_STATUS_OK,
+    StateStore,
+    UCLAMP_OWNED_ATTRS,
+    build_restore_sched_attr_checked,
+    execute_selective_sched_restore,
+    inspect_expected_written_values,
+    inspect_proc_starttime,
+    parse_valid_id,
+    parse_valid_int,
+    plan_selective_sched_restore,
+    thread_owned_attrs,
+)
 from .syscalls import (
+    PROTECTED_POLICIES,
     RT_POLICIES,
+    SCHED_FLAG_KEEP_ALL,
     SCHED_FLAG_RESET_ON_FORK,
+    SCHED_FLAG_UTIL_CLAMP_MAX,
     SCHED_FLAG_UTIL_CLAMP_MIN,
     SCHED_RR,
     SchedAttr,
     SyscallOps,
+    UCLAMP_MAX_DEFAULT,
+    UCLAMP_MIN_DEFAULT,
+    UCLAMP_RESET,
 )
 from .topology import CPU_SYSFS, parse_cpulist
 
@@ -264,13 +288,30 @@ def check_rt_starvation_protection(
     return False, "no active kernel RT starvation protection (rt_runtime throttling or fair_server)"
 
 
-def list_process_tids(pid: int, proc_root: str = "/proc") -> list[int]:
+def list_process_tids_checked(pid: int, proc_root: str = "/proc") -> tuple[list[int], bool]:
+    """List TIDs under /proc/<pid>/task, distinguishing gone vs incomplete/indeterminate read."""
     task_dir = os.path.join(proc_root, str(pid), "task")
     try:
-        tids = [int(name) for name in os.listdir(task_dir) if name.isdigit()]
-        return sorted(tids) if tids else [pid]
-    except OSError:
-        return [pid]
+        names = os.listdir(task_dir)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            st_status, _ = inspect_proc_starttime(pid, proc_root=proc_root)
+            if st_status == PROC_STATUS_GONE:
+                return [], True
+            return [pid], False
+        return [pid], False
+    tids = sorted(int(name) for name in names if name.isdigit())
+    if tids:
+        return tids, True
+    st_status, _ = inspect_proc_starttime(pid, proc_root=proc_root)
+    if st_status == PROC_STATUS_GONE:
+        return [], True
+    return [pid], False
+
+
+def list_process_tids(pid: int, proc_root: str = "/proc") -> list[int]:
+    tids, _ = list_process_tids_checked(pid, proc_root=proc_root)
+    return tids if tids else [pid]
 
 
 def read_schedstat_run_ns(pid: int, tid: int | None = None, proc_root: str = "/proc") -> int | None:
@@ -300,6 +341,7 @@ class CompositorRTManager:
         state: StateStore,
         *,
         enabled: bool = True,
+        persist_state: bool = True,
         proc_root: str = "/proc",
         drm_root: str = "/sys/class/drm",
         proc_sys_kernel: str = "/proc/sys/kernel",
@@ -310,6 +352,7 @@ class CompositorRTManager:
         self.syscalls = syscalls
         self.state = state
         self.enabled = enabled
+        self.persist_state = persist_state
         self.proc_root = proc_root
         self.drm_root = drm_root
         self.proc_sys_kernel = proc_sys_kernel
@@ -323,66 +366,256 @@ class CompositorRTManager:
         self.current_uclamp_min: int | None = None
         self.already_rt_pids: set[tuple[int, int]] = set()
         self.demoted_sessions: set[tuple[int, int]] = set()
+        self._external_sched_sessions: set[tuple[int, int]] = set()
+        self._restore_required: bool = False
         self._samples: deque[tuple[float, int]] = deque()
         self.last_gate_reason: str = "uninitialized"
+
+    def reset_eligibility(self, pid: int | None = None) -> None:
+        """Explicitly clear session-scoped RT promotion blocks (R6-13)."""
+        if pid is None:
+            self.already_rt_pids.clear()
+            self.demoted_sessions.clear()
+            self._external_sched_sessions.clear()
+        else:
+            self.already_rt_pids = {k for k in self.already_rt_pids if k[0] != pid}
+            self.demoted_sessions = {k for k in self.demoted_sessions if k[0] != pid}
+            self._external_sched_sessions = {k for k in self._external_sched_sessions if k[0] != pid}
+
+    def _persist_before_mutation(self) -> bool:
+        """Flush recorded compositor baseline to disk BEFORE executing RT promotion."""
+        if not self.persist_state or not self.state.dirty:
+            return True
+        try:
+            self.state.flush()
+            return True
+        except OSError:
+            self.state.dirty = True
+            return False
 
     def _clear_promoted(self) -> None:
         self.promoted_pid = None
         self.promoted_starttime = None
         self.promoted_exe = None
         self.current_uclamp_min = None
+        self._restore_required = False
         self._samples.clear()
 
-    def adopt_from_state(self, now: float | None = None) -> bool:
-        """Adopt a live previously-promoted compositor from state.json so it is never orphaned."""
+    def reconcile_retained_state(self, now: float | None = None) -> bool:
+        """Adopt a still-RT retained compositor OR reconcile a retained non-RT compositor record.
+
+        Enforces conservative legacy SCHED_RR/5 signature checks (R6-03), shared effective
+        uclamp validation & EINVAL scheduler-only fallback (R6-01), and mandatory demotion when
+        compositor_rt is disabled (R6-02).
+        """
         if self.promoted_pid is not None:
             return True
         saved = self.state.compositor
+        if saved is None:
+            return True
         if not isinstance(saved, dict):
+            self.last_gate_reason = "malformed persisted compositor record"
             return False
-        try:
-            pid = int(saved["pid"])
-            tid = int(saved.get("tid", pid))
-            starttime = int(saved["starttime"])
-        except (KeyError, TypeError, ValueError):
-            return False
-        if pid <= 0 or tid <= 0:
+        pid = parse_valid_id(saved.get("pid"))
+        tid = parse_valid_id(saved.get("tid", pid))
+        starttime = parse_valid_int(saved.get("starttime"), min_val=0)
+        if pid is None or tid is None or starttime is None:
+            self.last_gate_reason = "malformed persisted compositor record"
             return False
 
-        cur_start = read_proc_starttime(pid, proc_root=self.proc_root)
-        if cur_start != starttime:
+        st_status, cur_start = inspect_proc_starttime(tid, proc_root=self.proc_root)
+        if st_status == PROC_STATUS_GONE:
+            self.state.forget_compositor()
+            return True
+        if st_status != PROC_STATUS_OK or cur_start is None:
+            self.last_gate_reason = "indeterminate starttime inspection during compositor reconciliation"
             return False
+        if cur_start != starttime:
+            self.state.forget_compositor()
+            return True
         try:
             cur_attr = self.syscalls.sched_getattr(tid)
-        except OSError:
-            return False
-        if cur_attr.sched_policy not in RT_POLICIES:
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                self.state.forget_compositor()
+                return True
+            self.last_gate_reason = f"sched_getattr failed during compositor reconciliation: {exc}"
             return False
 
+        exp_policy, exp_policy_bad = inspect_expected_written_values(saved, "policy")
+        exp_priority, exp_priority_bad = inspect_expected_written_values(saved, "priority")
+        if exp_policy_bad or exp_priority_bad:
+            self.last_gate_reason = "malformed saved compositor written metadata"
+            return False
+
+        # Conservative adoption signature (R6-03): modern records require matching written policy/prio;
+        # legacy records require the exact Aurora SCHED_RR/5 signature (never adopt external SCHED_FIFO!).
+        has_sched_written = bool(exp_policy or exp_priority)
+        owned_now = thread_owned_attrs(saved)
+        if OWNED_SCHED not in owned_now:
+            matches_our_rt = False
+        elif has_sched_written:
+            matches_our_rt = (
+                cur_attr.sched_policy in RT_POLICIES
+                and (not exp_policy or int(cur_attr.sched_policy) in exp_policy)
+                and (not exp_priority or int(cur_attr.sched_priority) in exp_priority)
+            )
+        else:
+            matches_our_rt = (
+                int(cur_attr.sched_policy) == SCHED_RR
+                and int(cur_attr.sched_priority) == COMPOSITOR_RT_PRIORITY
+            )
+
+        if matches_our_rt:
+            t = self._clock() if now is None else now
+            # R7-13: Materialize explicit ownership & written evidence on legacy RT adoption;
+            # acquire uclamp_min ownership ONLY if live uclamp_min matches a known legacy target!
+            if not isinstance(saved.get("owned"), list) or not has_sched_written:
+                mat_owned: list[str] = [OWNED_SCHED]
+                mat_written: dict[str, int] = dict(saved.get("written") or {})
+                mat_written["policy"] = int(cur_attr.sched_policy)
+                mat_written["priority"] = int(cur_attr.sched_priority)
+                if int(cur_attr.sched_flags) & SCHED_FLAG_RESET_ON_FORK:
+                    mat_written["flags"] = SCHED_FLAG_RESET_ON_FORK
+                live_umin = int(cur_attr.sched_util_min)
+                orig_umin = parse_valid_int(saved.get("uclamp_min"), min_val=0)
+                if (
+                    self.syscalls.uclamp_supported
+                    and orig_umin is not None
+                    and live_umin in LEGACY_COMPOSITOR_UCLAMP_MINS
+                ):
+                    mat_owned.append(OWNED_UCLAMP_MIN)
+                    mat_written["uclamp_min"] = live_umin
+                else:
+                    mat_written.pop("uclamp_min", None)
+                saved["owned"] = sorted(mat_owned)
+                saved["written"] = mat_written
+                self.state.dirty = True
+                self._persist_before_mutation()
+                owned_now = set(mat_owned)
+
+            self.promoted_pid = pid
+            self.promoted_starttime = starttime
+            exe = saved.get("exe")
+            self.promoted_exe = str(exe) if exe else None
+            owns_adopted_umin = self.syscalls.uclamp_supported and bool(owned_now & UCLAMP_OWNED_ATTRS)
+            self.current_uclamp_min = int(cur_attr.sched_util_min) if owns_adopted_umin else None
+            self._samples.clear()
+            run_ns = read_schedstat_run_ns(pid, pid, proc_root=self.proc_root)
+            if run_ns is not None:
+                self._samples.append((t, run_ns))
+            if not self.enabled:
+                # RT is disabled: mark mandatory restore & attempt immediately while keeping watchdog active (R6-02)!
+                self._restore_required = True
+                if self.restore():
+                    self.last_gate_reason = "restored retained RT compositor (RT disabled)"
+                    return True
+                self.last_gate_reason = "retained RT compositor pending mandatory restore (RT disabled)"
+                return False
+            self.last_gate_reason = "adopted promoted compositor from persisted state"
+            return True
+
+        # Retained compositor does NOT match our RT promotion (e.g. already CFS, or externally changed
+        # to SCHED_FIFO/4): execute selective restoration with conservative legacy & EINVAL handling (R6-01, R6-03).
+        if cur_attr.sched_policy in RT_POLICIES:
+            self.already_rt_pids.add((pid, starttime))
+        status, released, pruned, _relinq, err = execute_selective_sched_restore(
+            tid,
+            saved,
+            cur_attr,
+            owned_now,
+            self.syscalls,
+            proc_root=self.proc_root,
+            include_uclamp=self.syscalls.uclamp_supported,
+            allow_legacy_rt=True,
+        )
+        if status == "gone":
+            self.state.forget_compositor()
+            return True
+        if status == "ok":
+            self.state.forget_compositor()
+            return True
+        if status == "partial":
+            self.state.clear_compositor_owned(released, pruned)
+            self._persist_before_mutation()
+            self.last_gate_reason = err or "retained compositor partial restore"
+            return False
+        self.last_gate_reason = err or "retained compositor selective restore failed"
+        return False
+
+    def reconcile_pending_restore(
+        self,
+        *,
+        active_compositor_pid: int | None = None,
+        session_active: bool = True,
+        allow_unknown_active: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Retry mandatory compositor demotion/reconciliation independently of active promotion (R6-02)."""
         t = self._clock() if now is None else now
-        self.promoted_pid = pid
-        self.promoted_starttime = starttime
-        exe = saved.get("exe")
-        self.promoted_exe = str(exe) if exe else None
-        self.current_uclamp_min = int(cur_attr.sched_util_min) if self.syscalls.uclamp_supported else None
-        self._samples.clear()
-        run_ns = read_schedstat_run_ns(pid, pid, proc_root=self.proc_root)
-        if run_ns is not None:
-            self._samples.append((t, run_ns))
-        self.last_gate_reason = "adopted promoted compositor from persisted state"
+        if self.promoted_pid is None and self.state.compositor is not None:
+            if not self.reconcile_retained_state(now=t):
+                return False
+        if self.promoted_pid is None:
+            return True
+
+        must_restore = (
+            self._restore_required
+            or not self.enabled
+            or not session_active
+            or (self.promoted_pid, self.promoted_starttime) in self.demoted_sessions
+            or (
+                not allow_unknown_active
+                and (active_compositor_pid is None or active_compositor_pid != self.promoted_pid)
+            )
+            or (
+                allow_unknown_active
+                and active_compositor_pid is not None
+                and active_compositor_pid != self.promoted_pid
+            )
+        )
+        if must_restore:
+            self._restore_required = True
+            return self.restore()
         return True
+
+    @staticmethod
+    def _clamp_restore_attr_for_live(cur_attr: SchedAttr, attr: SchedAttr) -> None:
+        """Ensure restored uclamp_min never exceeds effective uclamp_max (kernel uclamp_validate)."""
+        if not (attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN):
+            return
+        eff_min = UCLAMP_MIN_DEFAULT if attr.sched_util_min == UCLAMP_RESET else int(attr.sched_util_min)
+        if attr.sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX:
+            eff_max = UCLAMP_MAX_DEFAULT if attr.sched_util_max == UCLAMP_RESET else int(attr.sched_util_max)
+        else:
+            eff_max = int(cur_attr.sched_util_max)
+        if eff_min > eff_max:
+            attr.sched_util_min = UCLAMP_RESET if eff_max == UCLAMP_MIN_DEFAULT else eff_max
+
+    def adopt_from_state(self, now: float | None = None) -> bool:
+        """Adopt a live previously-promoted RT compositor from state.json so it is never orphaned."""
+        if self.promoted_pid is not None:
+            return True
+        if self.state.compositor is None:
+            return False
+        self.reconcile_retained_state(now=now)
+        return self.promoted_pid is not None
 
     def evaluate_gates(self, pid: int) -> CompositorRTGateResult:
         if not self.enabled:
             return CompositorRTGateResult(False, "disabled by config/flag")
 
-        starttime = read_proc_starttime(pid, proc_root=self.proc_root)
-        if starttime is None:
+        st_status, starttime = inspect_proc_starttime(pid, proc_root=self.proc_root)
+        if st_status == PROC_STATUS_GONE:
             return CompositorRTGateResult(False, f"compositor pid {pid} does not exist")
+        if st_status != PROC_STATUS_OK or starttime is None:
+            return CompositorRTGateResult(False, f"cannot inspect starttime for compositor pid {pid}")
 
         session_key = (pid, starttime)
         if session_key in self.demoted_sessions:
             return CompositorRTGateResult(False, "compositor demoted by runaway watchdog this session")
+        if session_key in self._external_sched_sessions:
+            return CompositorRTGateResult(False, "compositor scheduler policy externally changed this session")
         if session_key in self.already_rt_pids:
             return CompositorRTGateResult(False, "compositor already uses RT scheduling", already_rt=True)
 
@@ -391,7 +624,14 @@ class CompositorRTManager:
             return CompositorRTGateResult(False, reason, exe_path=exe_path)
 
         # Gate 4: never touch or downgrade any compositor that already has an RT/DEADLINE thread.
-        for tid in list_process_tids(pid, proc_root=self.proc_root):
+        tids, tids_complete = list_process_tids_checked(pid, proc_root=self.proc_root)
+        if not tids_complete:
+            return CompositorRTGateResult(
+                False,
+                f"incomplete thread enumeration for compositor pid {pid}",
+                exe_path=exe_path,
+            )
+        for tid in tids:
             try:
                 cur = self.syscalls.sched_getattr(tid)
             except OSError as exc:
@@ -423,6 +663,54 @@ class CompositorRTManager:
 
         return CompositorRTGateResult(True, "all safety gates passed", exe_path=exe_path)
 
+    def _revalidate_before_promote(
+        self,
+        pid: int,
+        starttime: int,
+        expected_exe: str | None,
+        orig_attr: SchedAttr,
+        uclamp_min: int,
+    ) -> tuple[bool, str]:
+        """Revalidate generation, binary gate, and live non-RT status AFTER persistence flush (R7-01)."""
+        st_re, start_re = inspect_proc_starttime(pid, proc_root=self.proc_root)
+        if st_re != PROC_STATUS_OK or start_re != starttime:
+            return False, "compositor identity changed during state persistence"
+
+        ok_bin, reason_bin, exe_re = check_binary_gate(pid, proc_root=self.proc_root)
+        if not ok_bin or (expected_exe is not None and exe_re != expected_exe):
+            return False, f"compositor binary changed during state persistence: {reason_bin}"
+
+        tids_re, complete_re = list_process_tids_checked(pid, proc_root=self.proc_root)
+        if not complete_re:
+            return False, "incomplete thread enumeration during post-flush revalidation"
+        for tid in tids_re:
+            try:
+                t_attr = self.syscalls.sched_getattr(tid)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    continue
+                return False, f"post-flush sched_getattr({tid}) failed: {exc}"
+            if t_attr.sched_policy in RT_POLICIES:
+                self.already_rt_pids.add((pid, starttime))
+                return False, f"compositor thread {tid} became RT during state persistence"
+
+        try:
+            cur_re = self.syscalls.sched_getattr(pid)
+        except OSError as exc:
+            return False, f"post-flush sched_getattr({pid}) failed: {exc}"
+        if cur_re.sched_policy in RT_POLICIES:
+            self.already_rt_pids.add((pid, starttime))
+            return False, "compositor became RT during state persistence"
+        if (
+            int(cur_re.sched_policy) != int(orig_attr.sched_policy)
+            or int(cur_re.sched_nice) != int(orig_attr.sched_nice)
+            or int(cur_re.sched_priority) != int(orig_attr.sched_priority)
+        ):
+            return False, "compositor scheduler attributes changed during state persistence"
+        if self.syscalls.uclamp_supported and uclamp_min > int(cur_re.sched_util_max):
+            return False, "compositor uclamp_max tightened during state persistence"
+        return True, "ok"
+
     def ensure_promoted(
         self,
         pid: int | None,
@@ -431,30 +719,43 @@ class CompositorRTManager:
         now: float | None = None,
     ) -> bool:
         """Promote an eligible non-RT compositor or update its battery-safe uclamp_min."""
-        if pid is None or pid <= 0:
-            return False
-
         t = self._clock() if now is None else now
-        starttime = read_proc_starttime(pid, proc_root=self.proc_root)
-        if starttime is None:
+        if pid is None or pid <= 0:
+            self.reconcile_pending_restore(active_compositor_pid=None, session_active=True, now=t)
             return False
 
-        # If persisted state holds this exact promoted compositor (e.g. after crash-restart),
-        # adopt it so Gate 4 never misclassifies it into already_rt_pids.
-        if self.promoted_pid is None and self.state.compositor is not None:
-            self.adopt_from_state(now=t)
+        st_status, starttime = inspect_proc_starttime(pid, proc_root=self.proc_root)
+        if st_status != PROC_STATUS_OK or starttime is None:
+            self.reconcile_pending_restore(active_compositor_pid=pid, session_active=True, now=t)
+            return False
 
-        # Already promoted this exact compositor instance: just keep uclamp_min in sync.
+        # If persisted state holds a previously promoted compositor (e.g. after crash-restart),
+        # adopt it if still RT or reconcile & clear if already non-RT so stale records never deadlock.
+        if self.promoted_pid is None and self.state.compositor is not None:
+            if not self.reconcile_retained_state(now=t):
+                return False
+
+        # Already promoted this exact compositor instance: verify live ownership & keep uclamp_min in sync.
         if self.promoted_pid == pid and self.promoted_starttime == starttime:
-            if (pid, starttime) in self.demoted_sessions or not self.enabled:
+            if (pid, starttime) in self.demoted_sessions or not self.enabled or self._restore_required:
+                self._restore_required = True
                 self.restore()
                 return False
             self.update_uclamp(power, active)
-            return True
+            return self.promoted_pid == pid
 
         # If a different compositor PID was previously promoted, restore/clear it first.
+        # NEVER overwrite an unresolved previous compositor record!
         if self.promoted_pid is not None and (self.promoted_pid != pid or self.promoted_starttime != starttime):
+            self._restore_required = True
             self.restore()
+            if self.promoted_pid is not None:
+                self.last_gate_reason = "previous promoted compositor restoration still pending"
+                return False
+
+        if self.state.compositor is not None:
+            self.last_gate_reason = "unresolved persisted compositor record blocks new promotion"
+            return False
 
         gate = self.evaluate_gates(pid)
         self.last_gate_reason = gate.reason
@@ -473,6 +774,8 @@ class CompositorRTManager:
             return False
 
         uclamp_min = compute_compositor_uclamp_min(power, active)
+        if self.syscalls.uclamp_supported:
+            uclamp_min = min(uclamp_min, int(orig_attr.sched_util_max))
         new_attr = SchedAttr()
         new_attr.sched_policy = SCHED_RR
         new_attr.sched_priority = COMPOSITOR_RT_PRIORITY
@@ -481,24 +784,55 @@ class CompositorRTManager:
             new_attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN
             new_attr.sched_util_min = uclamp_min
 
+        written_comp: dict[str, int] = {
+            "policy": SCHED_RR,
+            "priority": COMPOSITOR_RT_PRIORITY,
+            "flags": SCHED_FLAG_RESET_ON_FORK,
+        }
+        owned_comp: list[str] = [OWNED_SCHED]
+        if self.syscalls.uclamp_supported:
+            written_comp["uclamp_min"] = uclamp_min
+            owned_comp.append(OWNED_UCLAMP_MIN)
         self.state.record_compositor(
             pid=pid,
             tid=pid,
             starttime=starttime,
             attr=orig_attr,
             exe=gate.exe_path or "",
+            owned=owned_comp,
         )
+        tx_init = self.state.begin_compositor_write(written_comp)
+        if not self._persist_before_mutation():
+            self.state.abort_compositor_write(tuple(written_comp.keys()), rollback=tx_init)
+            self.state.forget_compositor()
+            self.state.dirty = True
+            self.last_gate_reason = "compositor state persistence failed"
+            return False
+        # R7-01: Revalidate generation, binary eligibility, and live non-RT status AFTER persistence!
+        revalid_ok, revalid_reason = self._revalidate_before_promote(
+            pid, starttime, gate.exe_path, orig_attr, uclamp_min
+        )
+        if not revalid_ok:
+            self.state.abort_compositor_write(tuple(written_comp.keys()), rollback=tx_init)
+            self.state.forget_compositor()
+            self._persist_before_mutation()
+            self.last_gate_reason = revalid_reason
+            return False
         try:
             self.syscalls.sched_setattr(pid, new_attr)
         except OSError as exc:
+            self.state.abort_compositor_write(tuple(written_comp.keys()), rollback=tx_init)
             self.state.forget_compositor()
+            self._persist_before_mutation()
             self.last_gate_reason = f"sched_setattr failed: {exc}"
             return False
+        self.state.commit_compositor_write(tuple(written_comp.keys()))
 
         self.promoted_pid = pid
         self.promoted_starttime = starttime
         self.promoted_exe = gate.exe_path
         self.current_uclamp_min = uclamp_min if self.syscalls.uclamp_supported else None
+        self._restore_required = False
         self._samples.clear()
         run_ns = read_schedstat_run_ns(pid, pid, proc_root=self.proc_root)
         if run_ns is not None:
@@ -506,48 +840,234 @@ class CompositorRTManager:
         return True
 
     def update_uclamp(self, power: PowerState, active: bool) -> bool:
-        if self.promoted_pid is None or not self.syscalls.uclamp_supported:
-            return False
-        desired = compute_compositor_uclamp_min(power, active)
-        if desired == self.current_uclamp_min:
+        if self.promoted_pid is None:
             return False
 
-        # Verify starttime before touching the thread.
-        cur_start = read_proc_starttime(self.promoted_pid, proc_root=self.proc_root)
-        if cur_start != self.promoted_starttime:
+        # Verify starttime & live ownership BEFORE any unchanged-desired fast path (R6-13)!
+        st_status, cur_start = inspect_proc_starttime(self.promoted_pid, proc_root=self.proc_root)
+        if st_status == PROC_STATUS_ERROR:
+            return False
+        if st_status == PROC_STATUS_GONE or cur_start != self.promoted_starttime:
             self._clear_promoted()
             self.state.forget_compositor()
             return False
 
+        # Read live scheduler attributes BEFORE updating: never reimpose SCHED_RR or overwrite
+        # independently changed policy, priority, or uclamp_min (R5-03, R5-04, R6-13).
+        try:
+            cur_attr = self.syscalls.sched_getattr(self.promoted_pid)
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                self._clear_promoted()
+                self.state.forget_compositor()
+            return False
+
+        saved = self.state.compositor
+        owns_umin = self.syscalls.uclamp_supported
+        if isinstance(saved, dict):
+            exp_policy, exp_policy_bad = inspect_expected_written_values(saved, "policy")
+            exp_priority, exp_priority_bad = inspect_expected_written_values(saved, "priority")
+            exp_umin, exp_umin_bad = inspect_expected_written_values(saved, "uclamp_min")
+            if exp_policy_bad or exp_priority_bad or exp_umin_bad:
+                return False
+            sched_still_ours = (
+                (int(cur_attr.sched_policy) in exp_policy if exp_policy else cur_attr.sched_policy == SCHED_RR)
+                and (
+                    int(cur_attr.sched_priority) in exp_priority
+                    if exp_priority
+                    else cur_attr.sched_priority == COMPOSITOR_RT_PRIORITY
+                )
+            )
+            if not sched_still_ours:
+                # External scheduler change detected (FIFO or CFS): mark generation ineligible for
+                # auto re-promotion, prune sched ownership, and selectively restore remaining clamps (R6-13)!
+                if self.promoted_starttime is not None:
+                    self._external_sched_sessions.add((self.promoted_pid, self.promoted_starttime))
+                    if cur_attr.sched_policy in RT_POLICIES:
+                        self.already_rt_pids.add((self.promoted_pid, self.promoted_starttime))
+                self.state.clear_compositor_owned((OWNED_SCHED,), ("policy", "priority"))
+                self._restore_required = True
+                self.restore()
+                return False
+
+            saved_owned = thread_owned_attrs(saved)
+            owns_umin = self.syscalls.uclamp_supported and (
+                OWNED_UCLAMP_MIN in saved_owned or OWNED_UCLAMP in saved_owned
+            )
+            if owns_umin and exp_umin and int(cur_attr.sched_util_min) not in exp_umin:
+                # Compositor independently changed its own uclamp_min: permanently relinquish clamp
+                # ownership and prune uclamp_min from BOTH written and pending_written (R6-13)!
+                self.state.clear_compositor_owned(
+                    (OWNED_UCLAMP, OWNED_UCLAMP_MIN),
+                    ("uclamp_min",),
+                    refresh_baseline={"uclamp_min": int(cur_attr.sched_util_min)},
+                )
+                self._persist_before_mutation()
+                self.current_uclamp_min = None
+                return False
+
+            if not owns_umin:
+                self.current_uclamp_min = None
+                return False
+
+            pmap = saved.get("pending_written")
+            if isinstance(pmap, dict):
+                promote_keys: list[str] = []
+                live_vals: dict[str, int] = {
+                    "policy": int(cur_attr.sched_policy),
+                    "priority": int(cur_attr.sched_priority),
+                    "flags": int(cur_attr.sched_flags),
+                    "uclamp_min": int(cur_attr.sched_util_min),
+                }
+                for pk in ("policy", "priority", "uclamp_min"):
+                    if pk in pmap:
+                        pv = pmap[pk]
+                        if isinstance(pv, list):
+                            if any(parse_valid_int(item) == live_vals[pk] for item in pv):
+                                promote_keys.append(pk)
+                        elif parse_valid_int(pv) == live_vals[pk]:
+                            promote_keys.append(pk)
+                if "flags" in pmap:
+                    pf = pmap["flags"]
+                    cur_reset = int(cur_attr.sched_flags) & SCHED_FLAG_RESET_ON_FORK
+                    if isinstance(pf, list):
+                        if any(
+                            parse_valid_int(item, min_val=0) is not None
+                            and (int(item) & SCHED_FLAG_RESET_ON_FORK) == cur_reset
+                            for item in pf
+                        ):
+                            promote_keys.append("flags")
+                            live_vals["flags"] = cur_reset
+                    elif (
+                        parse_valid_int(pf, min_val=0) is not None
+                        and (int(pf) & SCHED_FLAG_RESET_ON_FORK) == cur_reset
+                    ):
+                        promote_keys.append("flags")
+                if promote_keys:
+                    self.state.promote_compositor_pending_to_written(promote_keys, live_values=live_vals)
+        elif cur_attr.sched_policy != SCHED_RR or cur_attr.sched_priority != COMPOSITOR_RT_PRIORITY:
+            if self.promoted_starttime is not None:
+                self._external_sched_sessions.add((self.promoted_pid, self.promoted_starttime))
+            self._clear_promoted()
+            return False
+
+        if not self.syscalls.uclamp_supported or not owns_umin:
+            return False
+
+        desired = compute_compositor_uclamp_min(power, active)
+        eff_desired = min(desired, int(cur_attr.sched_util_max))
+        if eff_desired == int(cur_attr.sched_util_min):
+            self.current_uclamp_min = eff_desired
+            return False
+
+        # Write-ahead transaction: persist pending_written["uclamp_min"] BEFORE syscall (R5-03)!
+        tx = self.state.begin_compositor_write({"uclamp_min": eff_desired})
+        if not self._persist_before_mutation():
+            self.state.abort_compositor_write(("uclamp_min",), rollback=tx)
+            self.state.dirty = True
+            return False
+
+        # R7-01: Revalidate generation & live scheduler/uclamp state AFTER persistence flush!
+        st_re, start_re = inspect_proc_starttime(self.promoted_pid, proc_root=self.proc_root)
+        if st_re == PROC_STATUS_GONE or (st_re == PROC_STATUS_OK and start_re != self.promoted_starttime):
+            self.state.abort_compositor_write(("uclamp_min",), rollback=tx)
+            self._clear_promoted()
+            self.state.forget_compositor()
+            self._persist_before_mutation()
+            return False
+        if st_re != PROC_STATUS_OK:
+            self.state.abort_compositor_write(("uclamp_min",), rollback=tx)
+            self._persist_before_mutation()
+            return False
+        try:
+            cur_re = self.syscalls.sched_getattr(self.promoted_pid)
+        except OSError as exc:
+            self.state.abort_compositor_write(("uclamp_min",), rollback=tx)
+            if exc.errno == errno.ESRCH:
+                self._clear_promoted()
+                self.state.forget_compositor()
+            self._persist_before_mutation()
+            return False
+        if (
+            int(cur_re.sched_policy) != int(cur_attr.sched_policy)
+            or int(cur_re.sched_priority) != int(cur_attr.sched_priority)
+            or int(cur_re.sched_util_min) != int(cur_attr.sched_util_min)
+            or eff_desired > int(cur_re.sched_util_max)
+        ):
+            self.state.abort_compositor_write(("uclamp_min",), rollback=tx)
+            self._persist_before_mutation()
+            if (
+                int(cur_re.sched_policy) != int(cur_attr.sched_policy)
+                or int(cur_re.sched_priority) != int(cur_attr.sched_priority)
+            ) and self.promoted_starttime is not None:
+                self._external_sched_sessions.add((self.promoted_pid, self.promoted_starttime))
+                if cur_re.sched_policy in RT_POLICIES:
+                    self.already_rt_pids.add((self.promoted_pid, self.promoted_starttime))
+            return False
+
+        # Use SCHED_FLAG_KEEP_ALL so update_uclamp can NEVER reimpose SCHED_RR or overwrite uclamp_max!
         attr = SchedAttr()
-        attr.sched_policy = SCHED_RR
-        attr.sched_priority = COMPOSITOR_RT_PRIORITY
-        attr.sched_flags = SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_UTIL_CLAMP_MIN
-        attr.sched_util_min = desired
+        attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN
+        attr.sched_util_min = eff_desired
         try:
             self.syscalls.sched_setattr(self.promoted_pid, attr)
-        except OSError:
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                self._clear_promoted()
+                self.state.forget_compositor()
+                return False
+            self.state.abort_compositor_write(("uclamp_min",), rollback=tx)
+            self._persist_before_mutation()
             return False
-        self.current_uclamp_min = desired
+
+        self.state.commit_compositor_write(("uclamp_min",))
+        self.current_uclamp_min = eff_desired
         return True
 
     def check_watchdog(self, now: float | None = None) -> bool:
         """Check schedstat CPU runtime; demote back to CFS if > 1.5 s CPU in <= 2.0 s wall time.
 
-        Returns True if the watchdog triggered a demotion.
+        Also retries mandatory restoration when _restore_required or compositor_rt is disabled (R7-02).
+        Returns True if the watchdog triggered a demotion or completed a mandatory restore retry.
         """
+        t = self._clock() if now is None else now
+        if self.promoted_pid is None and self.state.compositor is not None:
+            reconciled = self.reconcile_retained_state(now=t)
+            if self.promoted_pid is None:
+                return bool(reconciled and not self.enabled)
         if self.promoted_pid is None or self.promoted_starttime is None:
             return False
 
-        t = self._clock() if now is None else now
         pid = self.promoted_pid
         starttime = self.promoted_starttime
 
-        cur_start = read_proc_starttime(pid, proc_root=self.proc_root)
-        if cur_start != starttime:
+        st_status, cur_start = inspect_proc_starttime(pid, proc_root=self.proc_root)
+        if st_status == PROC_STATUS_ERROR:
+            # Indeterminate inspection failure: retain ownership & retry next tick!
+            return False
+        if st_status == PROC_STATUS_GONE or cur_start != starttime:
             self._clear_promoted()
             self.state.forget_compositor()
             return False
+
+        # If watchdog flagged this session OR mandatory restoration is required (e.g. RT disabled),
+        # keep retrying restoration on every watchdog tick until it succeeds (R7-02)!
+        if (pid, starttime) in self.demoted_sessions or self._restore_required or not self.enabled:
+            self._restore_required = True
+            restored = self.restore()
+            if (pid, starttime) in self.demoted_sessions:
+                self.last_gate_reason = (
+                    "demoted by runaway watchdog"
+                    if restored
+                    else "watchdog demotion pending (restore failed)"
+                )
+            else:
+                self.last_gate_reason = (
+                    "mandatory compositor restore completed"
+                    if restored
+                    else "mandatory compositor restore pending (restore failed)"
+                )
+            return restored
 
         run_ns = read_schedstat_run_ns(pid, pid, proc_root=self.proc_root)
         if run_ns is None:
@@ -595,6 +1115,11 @@ class CompositorRTManager:
 
     def restore(self) -> bool:
         """Restore compositor back to its saved original CFS attributes (never kills it)."""
+        if self.promoted_pid is None and self.state.compositor is not None:
+            if not self.reconcile_retained_state():
+                return False
+            if self.promoted_pid is None:
+                return True
         if self.promoted_pid is None or self.promoted_starttime is None:
             return False
 
@@ -602,8 +1127,11 @@ class CompositorRTManager:
         starttime = self.promoted_starttime
         saved = self.state.compositor
 
-        cur_start = read_proc_starttime(pid, proc_root=self.proc_root)
-        if cur_start != starttime:
+        st_status, cur_start = inspect_proc_starttime(pid, proc_root=self.proc_root)
+        if st_status == PROC_STATUS_ERROR:
+            # Indeterminate inspection failure: retain ownership and state for retry!
+            return False
+        if st_status == PROC_STATUS_GONE or cur_start != starttime:
             self._clear_promoted()
             self.state.forget_compositor()
             return False
@@ -611,14 +1139,48 @@ class CompositorRTManager:
         if saved is None:
             return False
 
-        restore_attr = build_restore_sched_attr(saved, include_uclamp=self.syscalls.uclamp_supported)
+        # Read current live attributes and execute shared selective restoration with
+        # effective uclamp validation & EINVAL scheduler-only fallback (R5-04, R6-01, R6-03).
         try:
-            self.syscalls.sched_setattr(pid, restore_attr)
+            cur_attr = self.syscalls.sched_getattr(pid)
         except OSError as exc:
             if exc.errno == errno.ESRCH:
                 self._clear_promoted()
                 self.state.forget_compositor()
                 return False
+            return False
+
+        owned_now = thread_owned_attrs(saved)
+        status, released, pruned, sched_relinq, err = execute_selective_sched_restore(
+            pid,
+            saved,
+            cur_attr,
+            owned_now,
+            self.syscalls,
+            proc_root=self.proc_root,
+            include_uclamp=self.syscalls.uclamp_supported,
+            allow_legacy_rt=True,
+        )
+        # R7-14: Detect confirmed external scheduler mismatch BEFORE clearing ownership so a
+        # missing-PID snapshot followed by reappearance NEVER re-promotes an externally demoted compositor!
+        if sched_relinq:
+            self._external_sched_sessions.add((pid, starttime))
+            if cur_attr.sched_policy in RT_POLICIES:
+                self.already_rt_pids.add((pid, starttime))
+        if status == "gone":
+            self._clear_promoted()
+            self.state.forget_compositor()
+            return False
+        if status == "partial":
+            # Scheduler policy restored (demoted from RT!); retain ONLY unresolved clamp ownership (R6-01, R7-03)!
+            self.state.clear_compositor_owned(released, pruned)
+            self._persist_before_mutation()
+            if OWNED_SCHED in released:
+                self._clear_promoted()
+            self.last_gate_reason = err or "compositor partial restore (clamps pending)"
+            return False
+        if status != "ok":
+            self.last_gate_reason = err or "compositor selective restore failed"
             return False
 
         self._clear_promoted()

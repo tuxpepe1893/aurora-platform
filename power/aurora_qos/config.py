@@ -11,7 +11,8 @@ DEFAULT_CONFIG_PATH = "/etc/aurora/qos.conf"
 
 VALID_COMPOSITOR_RT = frozenset({"auto", "off"})
 VALID_TIER3_ECORE_CAP = frozenset({"auto", "off"})
-VALID_TIER3_TIMERSLACK = frozenset({"auto", "off"})
+VALID_TIER3_TIMERSLACK = frozenset({"auto", "on", "off"})
+VALID_TIER3_THREAD_DEMOTION = frozenset({"on", "off"})
 VALID_BG_SLICE_ECORE_CAP = frozenset({"auto", "on", "off"})
 VALID_ADAPTERS = frozenset({"auto", "hyprland", "sway", "niri", "kwin", "gnome", "fallback"})
 TRUE_VALUES = frozenset({"on", "yes", "1", "true"})
@@ -23,7 +24,8 @@ class QosConfig:
     compositor_rt: str = "auto"
     memory_low: bool = True
     tier3_ecore_cap: str = "auto"
-    tier3_timerslack: str = "auto"
+    tier3_timerslack: str = "off"
+    tier3_thread_demotion: str = "off"
     background_slice_ecore_cap: str | bool = "auto"
     terminal_ac_exempt: bool = True
     adapter: str = "auto"
@@ -83,6 +85,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
     memory_low = defaults.memory_low
     tier3_ecore_cap = defaults.tier3_ecore_cap
     tier3_timerslack = defaults.tier3_timerslack
+    tier3_thread_demotion = defaults.tier3_thread_demotion
     background_slice_ecore_cap = defaults.background_slice_ecore_cap
     terminal_ac_exempt = defaults.terminal_ac_exempt
     adapter = defaults.adapter
@@ -96,6 +99,10 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
             tier3_ecore_cap = _parse_choice(key, val, VALID_TIER3_ECORE_CAP, defaults.tier3_ecore_cap, warn)
         elif key == "tier3_timerslack":
             tier3_timerslack = _parse_choice(key, val, VALID_TIER3_TIMERSLACK, defaults.tier3_timerslack, warn)
+        elif key == "tier3_thread_demotion":
+            tier3_thread_demotion = _parse_choice(
+                key, val, VALID_TIER3_THREAD_DEMOTION, defaults.tier3_thread_demotion, warn
+            )
         elif key == "background_slice_ecore_cap":
             background_slice_ecore_cap = _parse_bg_slice_cap(key, val, defaults.background_slice_ecore_cap, warn)
         elif key == "terminal_ac_exempt":
@@ -110,6 +117,7 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH, warn=None) -> QosConfig:
         memory_low=memory_low,
         tier3_ecore_cap=tier3_ecore_cap,
         tier3_timerslack=tier3_timerslack,
+        tier3_thread_demotion=tier3_thread_demotion,
         background_slice_ecore_cap=background_slice_ecore_cap,
         terminal_ac_exempt=terminal_ac_exempt,
         adapter=adapter,

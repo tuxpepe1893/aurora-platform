@@ -426,6 +426,142 @@ class NiriAdapterTests(unittest.TestCase):
                 srv.close()
                 th.join(timeout=1.0)
 
+    def test_codex_r6_20_hyprland_and_niri_incomplete_visibility_never_demote(self):
+        """R6-20: Missing/empty Hyprland monitors or Niri workspaces sets has_visibility=False and never demotes."""
+        from aurora_qos.enforcer import TIER_HIDDEN, TIER_NEUTRAL, classify_apps
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            fake_proc = Path(tmp) / "proc"
+            uid = os.getuid()
+            _write_fake_proc_uids(fake_proc, {4101: uid, 4102: uid})
+
+            # 1. Hyprland with valid clients + missing/empty monitors response -> has_visibility=False!
+            hypr = HyprlandAdapter(expected_uid=uid, proc_root=str(fake_proc))
+            hypr._evt_sock = object()  # satisfy connected check
+            hypr.compositor_pid = 500
+            hypr_clients = [
+                {"address": "0x1", "pid": 4101, "class": "Alacritty", "workspace": {"id": 1, "name": "1"}, "mapped": True, "hidden": False},
+                {"address": "0x2", "pid": 4102, "class": "Firefox", "workspace": {"id": 1, "name": "1"}, "mapped": True, "hidden": False},
+            ]
+            for bad_monitors in (None, [], [{"activeWorkspace": {}}]):
+                with mock.patch.object(
+                    hypr,
+                    "_query_json",
+                    side_effect=[hypr_clients, {"address": "0x1"}, bad_monitors],
+                ):
+                    snap = hypr.snapshot()
+                self.assertIsNotNone(snap)
+                self.assertFalse(snap.has_visibility)
+                cls = classify_apps(snap)
+                self.assertEqual(cls.pid_tiers[4102], TIER_NEUTRAL)
+                self.assertNotEqual(cls.pid_tiers[4102], TIER_HIDDEN)
+
+            # 2. Niri with valid windows + missing/empty workspaces response -> has_visibility=False!
+            niri = NiriAdapter(expected_uid=uid, proc_root=str(fake_proc))
+            niri._evt_sock = object()
+            niri.compositor_pid = 501
+            niri_windows = [
+                {"id": 1, "pid": 4101, "app_id": "Alacritty", "workspace_id": 10, "is_focused": True},
+                {"id": 2, "pid": 4102, "app_id": "Firefox", "workspace_id": 10, "is_focused": False},
+            ]
+            for bad_ws in (None, [], [{"id": 10, "is_active": False, "is_focused": False}]):
+                with mock.patch.object(
+                    niri,
+                    "_query",
+                    side_effect=[niri_windows, bad_ws],
+                ):
+                    snap = niri.snapshot()
+                self.assertIsNotNone(snap)
+                self.assertFalse(snap.has_visibility)
+                cls = classify_apps(snap)
+                self.assertEqual(cls.pid_tiers[4102], TIER_NEUTRAL)
+                self.assertNotEqual(cls.pid_tiers[4102], TIER_HIDDEN)
+
+    def test_codex_r7_21_mixed_validity_workspaces_and_malformed_window_membership_never_demote(self):
+        """R7-21: Mixed-validity Hyprland monitors / Niri workspaces & malformed window workspaces never demote."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = Path(tmp) / "proc"
+            uid = os.getuid()
+            for pid in (4201, 4202, 4203):
+                pdir = fake_proc / str(pid)
+                pdir.mkdir(parents=True)
+                (pdir / "status").write_text(f"Name:\tapp\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8")
+
+            # 1. Hyprland: Monitor 1 valid (ws 1), Monitor 2 has empty activeWorkspace -> has_visibility=False!
+            hypr = HyprlandAdapter(expected_uid=uid, proc_root=str(fake_proc))
+            hypr._evt_sock = object()
+            hypr.compositor_pid = 500
+            hypr_clients = [
+                {"address": "0x1", "pid": 4201, "class": "Alacritty", "workspace": {"id": 1, "name": "1"}, "mapped": True, "hidden": False},
+                {"address": "0x2", "pid": 4202, "class": "Firefox", "workspace": {"id": 2, "name": "2"}, "mapped": True, "hidden": False},
+            ]
+            mixed_monitors = [
+                {"id": 0, "activeWorkspace": {"id": 1, "name": "1"}},
+                {"id": 1, "activeWorkspace": {}},
+            ]
+            with mock.patch.object(hypr, "_query_json", side_effect=[hypr_clients, {"address": "0x1"}, mixed_monitors]):
+                snap = hypr.snapshot()
+            self.assertIsNotNone(snap)
+            self.assertFalse(snap.has_visibility)
+            cls = classify_apps(snap)
+            self.assertEqual(cls.pid_tiers[4202], TIER_NEUTRAL)
+            self.assertNotEqual(cls.pid_tiers[4202], TIER_HIDDEN)
+
+            # 2. Hyprland: Valid monitors, but window 4203 has missing/malformed workspace -> stays visible (not Tier 3)!
+            valid_monitors = [{"id": 0, "activeWorkspace": {"id": 1, "name": "1"}, "specialWorkspace": {"id": 0}}]
+            clients_bad_ws = [
+                {"address": "0x1", "pid": 4201, "class": "Alacritty", "workspace": {"id": 1, "name": "1"}, "mapped": True, "hidden": False},
+                {"address": "0x2", "pid": 4202, "class": "Firefox", "workspace": {"id": 2, "name": "2"}, "mapped": True, "hidden": False},
+                {"address": "0x3", "pid": 4203, "class": "Code", "workspace": {}, "mapped": True, "hidden": False},
+            ]
+            with mock.patch.object(hypr, "_query_json", side_effect=[clients_bad_ws, {"address": "0x1"}, valid_monitors]):
+                snap2 = hypr.snapshot()
+            self.assertIsNotNone(snap2)
+            self.assertTrue(snap2.has_visibility)
+            cls2 = classify_apps(snap2)
+            self.assertEqual(cls2.pid_tiers[4202], TIER_HIDDEN)
+            self.assertEqual(cls2.pid_tiers[4203], TIER_NEUTRAL)
+
+            # 3. Niri: Workspace 1 active, Workspace 2 missing is_active boolean -> has_visibility=False!
+            niri = NiriAdapter(expected_uid=uid, proc_root=str(fake_proc))
+            niri._evt_sock = object()
+            niri.compositor_pid = 501
+            niri_windows = [
+                {"id": 1, "pid": 4201, "app_id": "Alacritty", "workspace_id": 1, "is_focused": True},
+                {"id": 2, "pid": 4202, "app_id": "Firefox", "workspace_id": 2, "is_focused": False},
+            ]
+            mixed_ws = [
+                {"id": 1, "is_active": True, "is_focused": True},
+                {"id": 2},
+            ]
+            with mock.patch.object(niri, "_query", side_effect=[niri_windows, mixed_ws]):
+                nsnap = niri.snapshot()
+            self.assertIsNotNone(nsnap)
+            self.assertFalse(nsnap.has_visibility)
+            ncls = classify_apps(nsnap)
+            self.assertEqual(ncls.pid_tiers[4202], TIER_NEUTRAL)
+            self.assertNotEqual(ncls.pid_tiers[4202], TIER_HIDDEN)
+
+            # 4. Niri: Valid workspaces, but window 4203 has missing/unknown workspace_id -> stays visible!
+            valid_ws = [
+                {"id": 1, "is_active": True, "is_focused": True},
+                {"id": 2, "is_active": False, "is_focused": False},
+            ]
+            niri_windows_bad = [
+                {"id": 1, "pid": 4201, "app_id": "Alacritty", "workspace_id": 1, "is_focused": True},
+                {"id": 2, "pid": 4202, "app_id": "Firefox", "workspace_id": 2, "is_focused": False},
+                {"id": 3, "pid": 4203, "app_id": "Code", "workspace_id": None, "is_focused": False},
+            ]
+            with mock.patch.object(niri, "_query", side_effect=[niri_windows_bad, valid_ws]):
+                nsnap2 = niri.snapshot()
+            self.assertIsNotNone(nsnap2)
+            self.assertTrue(nsnap2.has_visibility)
+            ncls2 = classify_apps(nsnap2)
+            self.assertEqual(ncls2.pid_tiers[4202], TIER_HIDDEN)
+            self.assertEqual(ncls2.pid_tiers[4203], TIER_NEUTRAL)
+
 
 class KWinGnomeFallbackTests(unittest.TestCase):
     def test_kwin_payload_parsing_and_script_verification(self):
@@ -843,6 +979,596 @@ class KWinGnomeFallbackTests(unittest.TestCase):
                 popen_fn=lambda *a, **kw: FakeProc(),
             )
             self.assertFalse(adapter.connect())
+
+    def test_codex_22_kwin_addmatch_error_readiness_freshness_and_owner_verification(self):
+        """#22: Verify AddMatch reply, require observer readiness, invalidate stale snapshots & lost owner/script."""
+        from aurora_qos.config import QosConfig
+        from aurora_qos.daemon import QosDaemon, UserSession
+        from aurora_qos.power import PowerMonitor
+
+        # 1. DbusKWinObserver.connect() MUST fail and close if AddMatch replies with DBUS_MSG_ERROR!
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            bus_path = Path(tmp) / "bus"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(bus_path))
+            srv.listen(2)
+
+            def broker_addmatch_fail():
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(2.0)
+
+                    def read_line():
+                        b = bytearray()
+                        while not b.endswith(b"\r\n"):
+                            ch = conn.recv(1)
+                            assert ch
+                            b.extend(ch)
+                        return bytes(b)
+
+                    assert read_line().startswith(b"\x00AUTH EXTERNAL ")
+                    conn.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                    assert read_line() == b"BEGIN\r\n"
+
+                    for _ in range(3):
+                        msg = read_dbus_message(conn)
+                        member = msg["headers"].get(DBUS_HDR_MEMBER)
+                        serial = msg["serial"]
+                        body = bytearray()
+                        if member == "Hello":
+                            _marshal_string(body, ":1.50")
+                            fields = [(DBUS_HDR_REPLY_SERIAL, "u", serial), (DBUS_HDR_SIGNATURE, "g", "s")]
+                            conn.sendall(pack_dbus_message(DBUS_MSG_METHOD_RETURN, serial + 10, fields, body=bytes(body)))
+                        elif member == "RequestName":
+                            body.extend(struct.pack("<I", 1))
+                            fields = [(DBUS_HDR_REPLY_SERIAL, "u", serial), (DBUS_HDR_SIGNATURE, "g", "u")]
+                            conn.sendall(pack_dbus_message(DBUS_MSG_METHOD_RETURN, serial + 10, fields, body=bytes(body)))
+                        elif member == "AddMatch":
+                            fields = [
+                                (DBUS_HDR_ERROR_NAME, "s", "org.freedesktop.DBus.Error.MatchRuleInvalid"),
+                                (DBUS_HDR_REPLY_SERIAL, "u", serial),
+                            ]
+                            conn.sendall(pack_dbus_message(DBUS_MSG_ERROR, serial + 10, fields))
+
+            th = threading.Thread(target=broker_addmatch_fail, daemon=True)
+            th.start()
+            try:
+                obs = DbusKWinObserver(str(bus_path), uid=os.getuid(), timeout=2.0)
+                self.assertFalse(obs.connect())
+                self.assertIsNone(obs.fileno())
+            finally:
+                th.join(timeout=2.0)
+                srv.close()
+
+        # 2. KWinAdapter.connect() MUST fail if helper stays alive without sending readiness handshake!
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            js = base / "observer.js"
+            js.write_text("// ok\n", encoding="utf-8")
+            os.chmod(js, 0o644)
+
+            class HungHelperProc:
+                def __init__(self):
+                    self.r, self.w = os.pipe()
+                    self.stdout = os.fdopen(self.r, "rb", buffering=0)
+                    self._dead = False
+
+                def poll(self):
+                    return 0 if self._dead else None
+
+                def terminate(self):
+                    self._dead = True
+                    try:
+                        os.close(self.w)
+                    except OSError:
+                        pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+            adapter_hung = KWinAdapter(
+                os.getuid(),
+                os.getgid(),
+                str(base),
+                script_path=str(js),
+                require_root_script=False,
+                run_fn=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="i 1\n", stderr=""),
+                popen_fn=lambda *a, **kw: HungHelperProc(),
+            )
+            with mock.patch.object(adapter_hung, "_wait_observer_ready", return_value=False):
+                self.assertFalse(adapter_hung.connect())
+
+        # 3. Stale snapshot timeout + independent owner/script liveness check invalidate _latest and trigger restore!
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            js = base / "observer.js"
+            js.write_text("// ok\n", encoding="utf-8")
+            os.chmod(js, 0o644)
+            fake_proc = base / "proc"
+            uid = os.getuid()
+            _write_fake_proc_uids(fake_proc, {4301: uid})
+
+            now = [100.0]
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b'{"ready": true, "kwin_owner": ":1.12"}\n')
+            owner_reply = ['s ":1.12"\n']
+            loaded_reply = ["b true\n"]
+
+            def fake_run(cmd, **_kwargs):
+                if "loadScript" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="i 9\n", stderr="")
+                if "GetNameOwner" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=owner_reply[0], stderr="")
+                if "isScriptLoaded" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=loaded_reply[0], stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            class LiveProc:
+                def __init__(self, rfd):
+                    self.stdout = os.fdopen(rfd, "rb", buffering=0)
+                    self._dead = False
+
+                def poll(self):
+                    return 0 if self._dead else None
+
+                def terminate(self):
+                    self._dead = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            adapter = KWinAdapter(
+                uid,
+                os.getgid(),
+                str(base),
+                script_path=str(js),
+                require_root_script=False,
+                proc_root=str(fake_proc),
+                startup_grace=3.0,
+                snapshot_max_age=20.0,
+                owner_check_interval=10.0,
+                clock=lambda: now[0],
+                run_fn=fake_run,
+                popen_fn=lambda *a, **kw: LiveProc(r_fd),
+            )
+            try:
+                self.assertTrue(adapter.connect())
+                snap_json = json.dumps({
+                    "windows": [{"id": "w1", "pid": 4301, "app_id": "firefox", "focused": False, "visible": False}]
+                })
+                os.write(w_fd, (json.dumps({"snapshot": snap_json}) + "\n").encode("utf-8"))
+                now[0] = 101.0
+                self.assertIsNotNone(adapter.snapshot())
+
+                # Heartbeat arrives at t=111.0 (and owner/script still valid at t=111.0) -> remains fresh!
+                os.write(w_fd, (json.dumps({"snapshot": snap_json}) + "\n").encode("utf-8"))
+                now[0] = 111.0
+                self.assertIsNotNone(adapter.snapshot())
+
+                # No heartbeat/event arrives for >= snapshot_max_age (20s) while helper stays alive -> stale invalidated!
+                now[0] = 132.0
+                self.assertIsNone(adapter.snapshot())
+                self.assertIsNone(adapter.fileno())
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+                adapter.close()
+
+            # 4. Silently unloaded JS script detected by independent isScriptLoaded check even before max_age!
+            r_fd2, w_fd2 = os.pipe()
+            os.write(w_fd2, b'{"ready": true, "kwin_owner": ":1.12"}\n')
+            now[0] = 200.0
+            adapter2 = KWinAdapter(
+                uid,
+                os.getgid(),
+                str(base),
+                script_path=str(js),
+                require_root_script=False,
+                proc_root=str(fake_proc),
+                startup_grace=3.0,
+                snapshot_max_age=30.0,
+                owner_check_interval=10.0,
+                clock=lambda: now[0],
+                run_fn=fake_run,
+                popen_fn=lambda *a, **kw: LiveProc(r_fd2),
+            )
+            try:
+                self.assertTrue(adapter2.connect())
+                os.write(w_fd2, (json.dumps({"snapshot": snap_json}) + "\n").encode("utf-8"))
+                now[0] = 201.0
+                self.assertIsNotNone(adapter2.snapshot())
+                loaded_reply[0] = "b false\n"
+                now[0] = 212.0  # > owner_check_interval (10s), < snapshot_max_age (30s)
+                self.assertIsNone(adapter2.snapshot())
+            finally:
+                try:
+                    os.close(w_fd2)
+                except OSError:
+                    pass
+                adapter2.close()
+
+    def test_codex_23_kwin_init_snapshot_timeout_backoff_uses_fallback_and_enforces_bg_slice(self):
+        """#23: Snapshot timeout enters backoff, uses fallback adapter, and background.slice stays enforced."""
+        from aurora_qos.config import QosConfig
+        from aurora_qos.daemon import QosDaemon, UserSession
+        from aurora_qos.power import PowerMonitor
+        from aurora_qos.topology import CpuCluster, CpuTopology, compute_ecore_uclamp_max
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            js = base / "observer.js"
+            js.write_text("// ok\n", encoding="utf-8")
+            os.chmod(js, 0o644)
+            fake_proc = base / "proc"
+            fake_cg = base / "cg"
+            uid = os.getuid()
+            gid = os.getgid()
+
+            bg_rel = f"/user.slice/user-{uid}.slice/user@{uid}.service/background.slice"
+            bg_dir = fake_cg / bg_rel.lstrip("/")
+            bg_dir.mkdir(parents=True)
+            (bg_dir / "cpu.uclamp.max").write_text("max\n", encoding="utf-8")
+            (bg_dir / "cgroup.procs").write_text("5501\n", encoding="utf-8")
+            (bg_dir / "cgroup.threads").write_text("5501\n", encoding="utf-8")
+            _write_fake_proc_uids(fake_proc, {5501: uid})
+            (fake_proc / "5501" / "comm").write_text("baloo_file\n", encoding="utf-8")
+            (fake_proc / "5501" / "cmdline").write_bytes(b"baloo_file\x00")
+            (fake_proc / "5501" / "cgroup").write_text(f"0::{bg_rel}\n", encoding="utf-8")
+
+            app_slice = fake_cg / f"user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+            app_slice.mkdir(parents=True)
+
+            now = [100.0]
+            kwin_load_calls = [0]
+            open_w_fds: list[int] = []
+
+            def fake_run(cmd, **_kwargs):
+                if "loadScript" in cmd:
+                    kwin_load_calls[0] += 1
+                    return subprocess.CompletedProcess(cmd, 0, stdout="i 5\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            class SilentHelperProc:
+                def __init__(self):
+                    rfd, wfd = os.pipe()
+                    open_w_fds.append(wfd)
+                    os.write(wfd, b'{"ready": true, "kwin_owner": ":1.12"}\n')
+                    self.stdout = os.fdopen(rfd, "rb", buffering=0)
+                    self._dead = False
+
+                def poll(self):
+                    return 0 if self._dead else None
+
+                def terminate(self):
+                    self._dead = True
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def build_kwin(_cfg, _sess):
+                a = KWinAdapter(
+                    uid,
+                    gid,
+                    str(base),
+                    script_path=str(js),
+                    require_root_script=False,
+                    proc_root=str(fake_proc),
+                    startup_grace=3.0,
+                    clock=lambda: now[0],
+                    run_fn=fake_run,
+                    popen_fn=lambda *a, **kw: SilentHelperProc(),
+                )
+                self.assertTrue(a.connect())
+                return a
+
+            session = UserSession(
+                uid=uid,
+                gid=gid,
+                runtime_dir=str(base),
+                app_slice_dir=str(app_slice),
+                background_slice_dir=str(bg_dir),
+            )
+            ecap = 520
+            topo = CpuTopology(
+                clusters=(
+                    CpuCluster(0, (0, 1, 2, 3), (0, 1, 2, 3), ecap, 2592000),
+                    CpuCluster(4, (4, 5, 6, 7), (4, 5, 6, 7), 1024, 4512000),
+                ),
+                cpu_capacities={0: ecap, 1: ecap, 2: ecap, 3: ecap, 4: 1024, 5: 1024, 6: 1024, 7: 1024},
+                e_cpus=(0, 1, 2, 3),
+                p_cpus=(4, 5, 6, 7),
+                other_cpus=(),
+                offline_cpus=(),
+                e_capacity=ecap,
+                p_capacity=1024,
+                is_asymmetric=True,
+                ecore_uclamp_max=compute_ecore_uclamp_max(ecap),
+            )
+            from aurora_qos.syscalls import SCHED_NORMAL, SchedAttr, SyscallOps
+
+            class _SimpleSyscalls(SyscallOps):
+                uclamp_supported = True
+
+                def sched_getattr(self, tid: int) -> SchedAttr:
+                    a = SchedAttr()
+                    a.sched_policy = SCHED_NORMAL
+                    return a
+
+                def sched_setattr(self, tid: int, attr: SchedAttr) -> None:
+                    pass
+
+                def ioprio_get(self, tid: int, who: int = 1) -> int:
+                    return 0
+
+                def ioprio_set(self, tid: int, ioprio: int, who: int = 1) -> None:
+                    pass
+
+            daemon = QosDaemon(
+                QosConfig(compositor_rt="off", adapter="kwin", background_slice_ecore_cap="auto"),
+                state_path=str(base / "state.json"),
+                status_path=str(base / "status.json"),
+                cpu_root=str(base / "no-cpu"),
+                proc_root=str(fake_proc),
+                cgroup_root=str(fake_cg),
+                syscalls=_SimpleSyscalls(),
+                power_monitor=PowerMonitor(profile_reader=lambda: "balanced", ac_reader=lambda: False),
+                session_discoverer=lambda: session,
+                adapter_selector=build_kwin,
+                persist_state=False,
+                adapter_init_backoff_seconds=30.0,
+                clock=lambda: now[0],
+            )
+            daemon.topology = topo
+            daemon.enforcer.topology = topo
+            try:
+                # 1. During KWin cold-start grace (no snapshot yet): background.slice MUST ALREADY be capped!
+                self.assertFalse(daemon.step())
+                self.assertEqual(daemon.adapter.name, "kwin")
+                self.assertEqual(kwin_load_calls[0], 1)
+                self.assertNotEqual((bg_dir / "cpu.uclamp.max").read_text().strip(), "max")
+
+                # 2. Startup grace expires (t=104.0) with no snapshot -> backoff activates, switches to fallback!
+                now[0] = 104.0
+                self.assertFalse(daemon.step())
+                self.assertEqual(daemon.adapter.name, "fallback")
+                self.assertNotEqual((bg_dir / "cpu.uclamp.max").read_text().strip(), "max")
+
+                # 3. During backoff (t=110.0, t=120.0 > rediscover 5s): fallback runs and KWin is NOT reloaded!
+                now[0] = 110.0
+                self.assertTrue(daemon.step())
+                self.assertEqual(daemon.adapter.name, "fallback")
+                self.assertEqual(kwin_load_calls[0], 1)
+
+                now[0] = 120.0
+                self.assertTrue(daemon.step())
+                self.assertEqual(daemon.adapter.name, "fallback")
+                self.assertEqual(kwin_load_calls[0], 1)
+
+                # 4. After backoff expires (t=140.0 > 104.0 + 30.0): KWin IS retried!
+                now[0] = 140.0
+                self.assertFalse(daemon.step())
+                self.assertEqual(daemon.adapter.name, "kwin")
+                self.assertEqual(kwin_load_calls[0], 2)
+            finally:
+                daemon.shutdown()
+                for fd in open_w_fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+    def test_codex_24_kwin_js_observer_preserves_active_pid_for_special_and_popup_windows(self):
+        """#24: Active special/popup window must NOT hide/demote its PID; unrelated desktop-shell excluded."""
+        import shutil
+
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node not installed")
+
+        js_path = ROOT / "power" / "kwin" / "aurora-qos-observer.js"
+        harness = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const desktop1 = { id: "d1", name: "Desktop 1" };
+const payloads = [];
+let timerCallback = null;
+
+global.QTimer = function () {
+    this.interval = 0;
+    this.singleShot = false;
+    this.started = false;
+    this.timeout = { connect: (fn) => { timerCallback = fn; } };
+    this.start = () => { this.started = true; };
+};
+
+global.callDBus = (_bus, _path, _iface, _member, jsonStr) => {
+    payloads.push(JSON.parse(jsonStr));
+};
+
+const makeSignal = () => {
+    const fns = [];
+    return {
+        connect: (fn) => fns.push(fn),
+        emit: (...a) => fns.forEach((fn) => fn(...a)),
+    };
+};
+
+// Scenario 1 (exact Codex #24 repro): active specialWindow + minimized normal window sharing PID 421.
+const winSpecial421 = {
+    internalId: "special-421", pid: 421, resourceClass: "myapp",
+    specialWindow: true, minimized: false, onAllDesktops: false, desktops: [desktop1]
+};
+const winMin421 = {
+    internalId: "normal-421", pid: 421, resourceClass: "myapp",
+    specialWindow: false, minimized: true, onAllDesktops: false, desktops: [desktop1]
+};
+const winHidden999 = {
+    internalId: "normal-999", pid: 999, resourceClass: "other",
+    specialWindow: false, minimized: true, onAllDesktops: false, desktops: [desktop1]
+};
+const winDock555 = {
+    internalId: "dock-555", pid: 555, resourceClass: "plasmashell",
+    dock: true, minimized: false, onAllDesktops: true, desktops: []
+};
+
+let currentList = [winSpecial421, winMin421, winHidden999, winDock555];
+const windowActivated = makeSignal();
+global.workspace = {
+    activeWindow: winSpecial421,
+    currentDesktop: desktop1,
+    windowList: () => currentList,
+    windowActivated,
+    windowAdded: makeSignal(),
+    windowRemoved: makeSignal(),
+    currentDesktopChanged: makeSignal(),
+};
+
+eval(src);
+
+// Scenario 2: active popupWindow (PID 422) with NO retained normal window.
+const winPopup422 = {
+    internalId: "popup-422", pid: 422, resourceClass: "launcher",
+    popupWindow: true, minimized: false, onAllDesktops: false, desktops: [desktop1]
+};
+currentList = [winPopup422, winHidden999, winDock555];
+global.workspace.activeWindow = winPopup422;
+windowActivated.emit();
+
+// Scenario 3: active desktop-shell dock (PID 555) with NO normal window -> excluded!
+currentList = [winDock555, winHidden999];
+global.workspace.activeWindow = winDock555;
+windowActivated.emit();
+
+// Scenario 4: QTimer heartbeat triggers fresh snapshot!
+if (timerCallback) {
+    timerCallback();
+}
+
+process.stdout.write(JSON.stringify(payloads));
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", harness, str(js_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payloads = json.loads(proc.stdout)
+        self.assertEqual(len(payloads), 4)
+
+        # Scenario 1: PID 421 MUST be focused & visible (NOT demoted!), dock 555 excluded.
+        p1 = payloads[0]
+        self.assertTrue(p1.get("heartbeat"))
+        self.assertEqual(p1.get("focused_pid"), 421)
+        by_pid1 = {w["pid"]: w for w in p1["windows"]}
+        self.assertNotIn(555, by_pid1)
+        self.assertTrue(by_pid1[421]["focused"])
+        self.assertTrue(by_pid1[421]["visible"])
+        self.assertFalse(by_pid1[999]["visible"])
+
+        snap1 = parse_kwin_payload(p1, compositor_pid=500)
+        self.assertIsNotNone(snap1)
+        cls1 = classify_apps(snap1, tier0_check=lambda _p: False)
+        self.assertEqual(cls1.pid_tiers[421], TIER_FOCUSED)
+        self.assertEqual(cls1.pid_tiers[999], TIER_HIDDEN)
+
+        # Scenario 2: popup-only PID 422 preserved via focused_pid!
+        p2 = payloads[1]
+        self.assertEqual(p2.get("focused_pid"), 422)
+        snap2 = parse_kwin_payload(p2, compositor_pid=500)
+        self.assertIsNotNone(snap2)
+        self.assertEqual(snap2.focused_pid, 422)
+        cls2 = classify_apps(snap2, tier0_check=lambda _p: False)
+        self.assertEqual(cls2.pid_tiers[422], TIER_FOCUSED)
+
+        # Scenario 3: pure desktop-shell dock (PID 555) stays excluded from windows and focused_pid!
+        p3 = payloads[2]
+        self.assertNotIn("focused_pid", p3)
+        self.assertNotIn(555, {w["pid"] for w in p3["windows"]})
+
+    def test_codex_r2_16_backoff_never_overflows_and_connect_failures_enter_backoff(self):
+        """R2-16: Failure #1025+ never raises OverflowError; connect()==False enters backoff until first valid snapshot."""
+        from aurora_qos.config import QosConfig
+        from aurora_qos.daemon import ADAPTER_INIT_BACKOFF_MAX_SECONDS, QosDaemon, UserSession
+        from aurora_qos.power import PowerMonitor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app_slice = base / "cg" / "user.slice/user-1000.slice/user@1000.service/app.slice"
+            app_slice.mkdir(parents=True)
+            now = [100.0]
+
+            session = UserSession(
+                uid=os.getuid(),
+                gid=os.getgid(),
+                runtime_dir=str(base),
+                app_slice_dir=str(app_slice),
+                background_slice_dir=None,
+            )
+            daemon = QosDaemon(
+                QosConfig(compositor_rt="off", adapter="kwin"),
+                state_path=str(base / "state.json"),
+                status_path=str(base / "status.json"),
+                cpu_root=str(base / "no-cpu"),
+                proc_root=str(base / "proc"),
+                cgroup_root=str(base / "cg"),
+                power_monitor=PowerMonitor(profile_reader=lambda: "balanced", ac_reader=lambda: True),
+                session_discoverer=lambda: session,
+                persist_state=False,
+                adapter_init_backoff_seconds=30.0,
+                clock=lambda: now[0],
+            )
+            try:
+                # 1. Saturating backoff: 1,500 consecutive failures (> 1,025!) MUST NOT raise OverflowError!
+                for _ in range(1500):
+                    daemon._record_adapter_init_failure("kwin", now[0])
+                self.assertEqual(daemon._adapter_backoff_delay["kwin"], ADAPTER_INIT_BACKOFF_MAX_SECONDS)
+                self.assertAlmostEqual(
+                    daemon._adapter_backoff_until["kwin"],
+                    now[0] + ADAPTER_INIT_BACKOFF_MAX_SECONDS,
+                )
+
+                # Reset backoff cleanly and verify connect() == False inside select_adapter enters backoff!
+                daemon._reset_adapter_backoff("kwin")
+                connect_attempts = [0]
+
+                class _FailingKWinAdapter:
+                    name = "kwin"
+                    has_visibility = True
+
+                    def __init__(self, *_a, **_kw):
+                        pass
+
+                    def connect(self) -> bool:
+                        connect_attempts[0] += 1
+                        return False
+
+                    def close(self) -> None:
+                        pass
+
+                with mock.patch("aurora_qos.daemon.KWinAdapter", _FailingKWinAdapter):
+                    # First step: KWin connect() returns False -> enters backoff, switches to fallback!
+                    self.assertTrue(daemon.step())
+                    self.assertEqual(connect_attempts[0], 1)
+                    self.assertEqual(daemon.adapter.name, "fallback")
+                    self.assertIn("kwin", daemon._adapter_backoff_until)
+                    self.assertEqual(daemon._adapter_init_failures["kwin"], 1)
+
+                    # 10s later (> 5s rediscover, < 30s backoff): KWin MUST NOT be retried yet!
+                    now[0] = 110.0
+                    self.assertTrue(daemon.step())
+                    self.assertEqual(connect_attempts[0], 1)
+                    self.assertEqual(daemon.adapter.name, "fallback")
+
+                    # 35s later (> 30s backoff): KWin IS retried, fails again -> backoff doubles to 60s!
+                    now[0] = 135.0
+                    self.assertTrue(daemon.step())
+                    self.assertEqual(connect_attempts[0], 2)
+                    self.assertEqual(daemon._adapter_init_failures["kwin"], 2)
+                    self.assertEqual(daemon._adapter_backoff_delay["kwin"], 60.0)
+            finally:
+                daemon.shutdown()
 
     def test_gnome_observer_then_introspect_is_hidden_poll_interval_and_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:

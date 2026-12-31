@@ -106,6 +106,10 @@ class CompositorAdapter(ABC):
         """True while a newly connected adapter is still awaiting its initial snapshot."""
         return False
 
+    def had_initial_snapshot(self) -> bool:
+        """True once this adapter connection has yielded at least one valid snapshot."""
+        return True
+
     @abstractmethod
     def close(self) -> None:
         """Close sockets or helper processes cleanly."""

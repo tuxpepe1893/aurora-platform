@@ -209,13 +209,31 @@ class NiriAdapter(CompositorAdapter):
             return None
 
         active_ws_ids: set[int] = set()
-        if isinstance(raw_workspaces, list):
+        known_ws_ids: set[int] = set()
+        workspaces_valid = isinstance(raw_workspaces, list) and len(raw_workspaces) > 0
+        if workspaces_valid:
             for ws in raw_workspaces:
                 if not isinstance(ws, dict):
-                    continue
+                    workspaces_valid = False
+                    break
                 ws_id = ws.get("id")
-                if isinstance(ws_id, int) and (ws.get("is_active") or ws.get("is_focused")):
+                if not isinstance(ws_id, int) or isinstance(ws_id, bool):
+                    workspaces_valid = False
+                    break
+                is_active = ws.get("is_active")
+                if not isinstance(is_active, bool):
+                    workspaces_valid = False
+                    break
+                if "is_focused" in ws and not isinstance(ws.get("is_focused"), bool):
+                    workspaces_valid = False
+                    break
+                known_ws_ids.add(ws_id)
+                if is_active or ws.get("is_focused", False):
                     active_ws_ids.add(ws_id)
+
+        # R6-20, R7-21: Never advertise visibility or demote windows unless EVERY workspace entry
+        # has a valid canonical ID and boolean activity metadata.
+        visibility_reliable = workspaces_valid and bool(active_ws_ids)
 
         windows: list[WindowInfo] = []
         focused_pid: int | None = None
@@ -224,7 +242,7 @@ class NiriAdapter(CompositorAdapter):
             if not isinstance(win, dict):
                 continue
             pid = win.get("pid")
-            if not isinstance(pid, int) or pid <= 0:
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 continue
             if self.expected_uid is not None and not is_pid_owned_by_uid(
                 pid, self.expected_uid, proc_root=self.proc_root
@@ -234,7 +252,12 @@ class NiriAdapter(CompositorAdapter):
             if focused:
                 focused_pid = pid
             ws_id = win.get("workspace_id")
-            visible = focused or (isinstance(ws_id, int) and ws_id in active_ws_ids)
+            ws_id_valid = isinstance(ws_id, int) and not isinstance(ws_id, bool)
+            if visibility_reliable and ws_id_valid and ws_id in known_ws_ids:
+                visible = focused or (ws_id in active_ws_ids)
+            else:
+                # R7-21: Missing, malformed, or unknown window workspace membership stays conservative!
+                visible = True
             windows.append(
                 WindowInfo(
                     window_id=str(win.get("id", f"pid:{pid}")),
@@ -253,7 +276,7 @@ class NiriAdapter(CompositorAdapter):
             compositor_pid=self.compositor_pid,
             compositor_name="niri",
             windows=tuple(windows),
-            has_visibility=True,
+            has_visibility=visibility_reliable,
             focused_pid=focused_pid,
             timestamp=time.monotonic(),
         )

@@ -156,7 +156,8 @@ class ConfigAndSyscallsTests(unittest.TestCase):
                 "compositor_rt = off\n"
                 "memory_low = off\n"
                 "tier3_ecore_cap = off\n"
-                "tier3_timerslack = off\n"
+                "tier3_timerslack = on\n"
+                "tier3_thread_demotion = on\n"
                 "background_slice_ecore_cap = on\n"
                 "terminal_ac_exempt = off\n"
                 "adapter = sway\n"
@@ -167,15 +168,17 @@ class ConfigAndSyscallsTests(unittest.TestCase):
             self.assertEqual(cfg.compositor_rt, "off")
             self.assertFalse(cfg.memory_low)
             self.assertEqual(cfg.tier3_ecore_cap, "off")
-            self.assertEqual(cfg.tier3_timerslack, "off")
+            self.assertEqual(cfg.tier3_timerslack, "on")
+            self.assertEqual(cfg.tier3_thread_demotion, "on")
             self.assertEqual(cfg.background_slice_ecore_cap, "on")
             self.assertFalse(cfg.terminal_ac_exempt)
             self.assertEqual(cfg.adapter, "sway")
             self.assertEqual(len(warnings), 1)
-            # Shipped qos.conf keeps defaults (auto for timerslack and background_slice_ecore_cap).
+            # Shipped qos.conf keeps safe defaults (inheritable thread demotion and timerslack off).
             shipped = load_config(ROOT / "power/qos.conf")
             self.assertEqual(shipped, QosConfig())
-            self.assertEqual(shipped.tier3_timerslack, "auto")
+            self.assertEqual(shipped.tier3_timerslack, "off")
+            self.assertEqual(shipped.tier3_thread_demotion, "off")
             self.assertEqual(shipped.background_slice_ecore_cap, "auto")
 
     def test_sched_attr_size_and_arch_numbers(self):
@@ -228,6 +231,133 @@ class ConfigAndSyscallsTests(unittest.TestCase):
         boost.sched_util_min = 256
         ops.sched_setattr(4242, boost)
         self.assertEqual(len(calls), 2)
+
+    def test_codex_r4_13_ioprio_validator_matches_kernel_and_rejects_oversized(self):
+        """R4-13: parse_valid_ioprio & LinuxSyscallOps.ioprio_set enforce 16-bit kernel rules with hints."""
+        from aurora_qos.syscalls import (
+            IOPRIO_CLASS_BE,
+            IOPRIO_CLASS_IDLE,
+            IOPRIO_CLASS_INVALID,
+            IOPRIO_CLASS_NONE,
+            IOPRIO_CLASS_RT,
+            IOPRIO_CLASS_SHIFT,
+            IOPRIO_HINT_SHIFT,
+            is_valid_ioprio,
+            parse_valid_ioprio,
+        )
+
+        # Valid encodings (including preserved 10-bit hint bits):
+        valid_values = [
+            0,  # IOPRIO_CLASS_NONE, level 0, hint 0
+            (IOPRIO_CLASS_NONE << IOPRIO_CLASS_SHIFT) | (1 << IOPRIO_HINT_SHIFT),  # NONE with hint, level 0
+            (IOPRIO_CLASS_RT << IOPRIO_CLASS_SHIFT) | 0,
+            (IOPRIO_CLASS_RT << IOPRIO_CLASS_SHIFT) | (7 << IOPRIO_HINT_SHIFT) | 7,
+            (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 4,
+            (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | (0x3FF << IOPRIO_HINT_SHIFT) | 6,
+            (IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT) | 0,
+            (IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT) | (3 << IOPRIO_HINT_SHIFT) | 7,
+        ]
+        for v in valid_values:
+            self.assertEqual(parse_valid_ioprio(v), v, f"expected valid ioprio {v:#x}")
+            self.assertTrue(is_valid_ioprio(v))
+
+        # Invalid encodings: non-int, bool, negative, >0xFFFF, unsupported classes 4..7, NONE with level != 0.
+        invalid_values = [
+            None,
+            True,
+            False,
+            "16388",
+            16388.0,
+            -1,
+            0x10000,
+            (1 << 32) + ((IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 4),
+            1,  # IOPRIO_CLASS_NONE with level 1
+            7,  # IOPRIO_CLASS_NONE with level 7
+            (IOPRIO_CLASS_NONE << IOPRIO_CLASS_SHIFT) | (1 << IOPRIO_HINT_SHIFT) | 2,
+            4 << IOPRIO_CLASS_SHIFT,
+            5 << IOPRIO_CLASS_SHIFT,
+            6 << IOPRIO_CLASS_SHIFT,
+            IOPRIO_CLASS_INVALID << IOPRIO_CLASS_SHIFT,
+        ]
+        for v in invalid_values:
+            self.assertIsNone(parse_valid_ioprio(v), f"expected invalid ioprio {v!r}")
+            self.assertFalse(is_valid_ioprio(v))
+
+        # LinuxSyscallOps.ioprio_set MUST reject invalid/oversized values with EINVAL before calling libc!
+        libc_calls = []
+
+        class FakeLibc:
+            def syscall(self, *args):
+                libc_calls.append(args)
+                return 0
+
+        ops = LinuxSyscallOps(machine="aarch64", libc=FakeLibc())
+        for bad in ((1 << 32) + 16388, 7 << IOPRIO_CLASS_SHIFT, 3, -5, True):
+            with self.assertRaises(OSError) as ctx:
+                ops.ioprio_set(1234, bad)
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+        self.assertEqual(libc_calls, [])
+
+        # Valid value with hint bits calls syscall once with exact integer encoding.
+        hinted = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | (5 << IOPRIO_HINT_SHIFT) | 4
+        ops.ioprio_set(1234, hinted)
+        self.assertEqual(len(libc_calls), 1)
+        self.assertEqual(int(libc_calls[0][3].value), hinted)
+
+    def test_codex_r7_17_clamp_only_eopnotsupp_never_applies_bare_reset_on_fork(self):
+        """R7-17 (syscalls): Clamp-only EOPNOTSUPP fallback MUST NOT apply SCHED_FLAG_RESET_ON_FORK alone."""
+        from aurora_qos.syscalls import SCHED_FLAG_RESET_ON_FORK, SCHED_NORMAL, syscall_numbers_for_arch
+
+        nrs = syscall_numbers_for_arch("aarch64")
+        set_calls = []
+
+        class FakeLibc:
+            def syscall(self, nr, tid, attr_ptr, *rest):
+                if int(nr.value) == nrs["sched_getattr"]:
+                    out = ctypes.cast(attr_ptr, ctypes.POINTER(SchedAttr)).contents
+                    out.sched_policy = SCHED_NORMAL
+                    out.sched_nice = 0
+                    out.sched_priority = 0
+                    out.sched_flags = 0
+                    return 0
+                attr = ctypes.cast(attr_ptr, ctypes.POINTER(SchedAttr)).contents
+                set_calls.append((int(attr.sched_policy), int(attr.sched_nice), int(attr.sched_flags)))
+                if attr.sched_flags & (SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX):
+                    ctypes.set_errno(errno.EOPNOTSUPP)
+                    return -1
+                return 0
+
+        # 1. Unmarked clamp-only SchedAttr with RESET_ON_FORK and unchanged policy/nice/prio:
+        ops = LinuxSyscallOps(machine="aarch64", libc=FakeLibc())
+        cap = SchedAttr()
+        cap.sched_policy = SCHED_NORMAL
+        cap.sched_nice = 0
+        cap.sched_priority = 0
+        cap.sched_flags = SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_UTIL_CLAMP_MAX
+        cap.sched_util_max = 415
+        with self.assertRaises(OSError) as ctx:
+            ops.sched_setattr(7777, cap)
+        self.assertEqual(ctx.exception.errno, errno.EOPNOTSUPP)
+        self.assertFalse(ops.uclamp_supported)
+        # MUST NOT have issued a second sched_setattr with bare SCHED_FLAG_RESET_ON_FORK!
+        self.assertEqual(len(set_calls), 1)
+        self.assertEqual(set_calls[0][2], SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_UTIL_CLAMP_MAX)
+
+        # 2. Subsequent clamp-only call when uclamp_supported is False also raises EOPNOTSUPP without syscall!
+        with self.assertRaises(OSError) as ctx2:
+            ops.sched_setattr(7777, cap)
+        self.assertEqual(ctx2.exception.errno, errno.EOPNOTSUPP)
+        self.assertEqual(len(set_calls), 1)
+
+        # 3. KEEP_ALL | RESET_ON_FORK | UTIL_CLAMP_MIN also never issues bare RESET_ON_FORK!
+        ops2 = LinuxSyscallOps(machine="aarch64", libc=FakeLibc())
+        keep_rof = SchedAttr()
+        keep_rof.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_UTIL_CLAMP_MIN
+        keep_rof.sched_util_min = 256
+        with self.assertRaises(OSError) as ctx3:
+            ops2.sched_setattr(7777, keep_rof)
+        self.assertEqual(ctx3.exception.errno, errno.EOPNOTSUPP)
+        self.assertEqual(len(set_calls), 2)
 
 
 if __name__ == "__main__":

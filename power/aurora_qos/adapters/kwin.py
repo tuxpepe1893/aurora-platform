@@ -62,6 +62,9 @@ DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER = 4
 MAX_DBUS_BODY = 4 * 1024 * 1024
 MAX_DBUS_FIELDS = 65536
 KWIN_STARTUP_GRACE_SECONDS = 3.0
+KWIN_SNAPSHOT_MAX_AGE_SECONDS = 30.0
+KWIN_OWNER_CHECK_INTERVAL_SECONDS = 15.0
+KWIN_OBSERVER_OWNER_POLL_SECONDS = 10.0
 MAX_POLL_READ_ITERS = 32
 MAX_POLL_READ_BYTES = 1024 * 1024
 TRUSTED_KWIN_SYMLINK_PREFIXES = ("/nix/store/",)
@@ -301,7 +304,9 @@ class DbusKWinObserver:
         self._serial: int = 0
         self.unique_name: str | None = None
         self.kwin_owner: str | None = None
+        self.kwin_owner_changed: bool = False
         self.name_lost: bool = False
+        self._pending_snapshots: list[str] = []
 
     def _next_serial(self) -> int:
         self._serial += 1
@@ -334,8 +339,10 @@ class DbusKWinObserver:
                 if msg["headers"].get(DBUS_HDR_REPLY_SERIAL) == serial:
                     return msg
             else:
-                # Handle interleaved signals (e.g. NameAcquired / NameOwnerChanged) cleanly.
-                self.handle_message(msg)
+                # Handle interleaved signals/calls cleanly without dropping snapshots.
+                payload = self.handle_message(msg)
+                if payload is not None:
+                    self._pending_snapshots.append(payload)
 
     def _send_reply(self, reply_serial: int, destination: str | None) -> None:
         if self._sock is None:
@@ -424,7 +431,7 @@ class DbusKWinObserver:
             )
             match_body = bytearray()
             _marshal_string(match_body, rule)
-            self._send_method_call(
+            match_reply = self._send_method_call(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
                 "org.freedesktop.DBus",
@@ -432,6 +439,9 @@ class DbusKWinObserver:
                 sig="s",
                 body=bytes(match_body),
             )
+            if match_reply["type"] != DBUS_MSG_METHOD_RETURN:
+                self.close()
+                return False
 
             # 4. GetNameOwner("org.kde.KWin") to strictly validate incoming Snapshot senders.
             owner_body = bytearray()
@@ -444,10 +454,14 @@ class DbusKWinObserver:
                 sig="s",
                 body=bytes(owner_body),
             )
-            if owner_reply["type"] == DBUS_MSG_METHOD_RETURN:
-                self.kwin_owner = _decode_body_strings(owner_reply["body"], owner_reply["endian"], 1)[0]
-            else:
-                self.kwin_owner = None
+            if owner_reply["type"] != DBUS_MSG_METHOD_RETURN:
+                self.close()
+                return False
+            owner = _decode_body_strings(owner_reply["body"], owner_reply["endian"], 1)[0]
+            if not owner:
+                self.close()
+                return False
+            self.kwin_owner = owner
 
             sock.settimeout(None)
             return True
@@ -468,11 +482,14 @@ class DbusKWinObserver:
             member = headers.get(DBUS_HDR_MEMBER)
             if member == "NameOwnerChanged":
                 try:
-                    name, _old_owner, new_owner = _decode_body_strings(msg["body"], msg["endian"], 3)
+                    name, old_owner, new_owner = _decode_body_strings(msg["body"], msg["endian"], 3)
                 except ValueError:
                     return None
                 if name == KWIN_BUS_NAME:
+                    prev_owner = self.kwin_owner
                     self.kwin_owner = new_owner or None
+                    if new_owner != old_owner and (prev_owner is not None or new_owner):
+                        self.kwin_owner_changed = True
                 return None
             if member == "NameLost":
                 try:
@@ -538,7 +555,57 @@ class DbusKWinObserver:
             )
         return None
 
+    def fileno(self) -> int | None:
+        if self._sock is None:
+            return None
+        return self._sock.fileno()
+
+    def verify_kwin_owner(self) -> bool:
+        """Independently verify org.kde.KWin still has the same unique bus owner."""
+        if self._sock is None or not self.kwin_owner:
+            return False
+        prev_timeout = self._sock.gettimeout()
+        self._sock.settimeout(self._timeout)
+        try:
+            owner_body = bytearray()
+            _marshal_string(owner_body, KWIN_BUS_NAME)
+            owner_reply = self._send_method_call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                sig="s",
+                body=bytes(owner_body),
+            )
+            if owner_reply["type"] != DBUS_MSG_METHOD_RETURN:
+                self.kwin_owner_changed = True
+                return False
+            cur_owner = _decode_body_strings(owner_reply["body"], owner_reply["endian"], 1)[0]
+            if not cur_owner or cur_owner != self.kwin_owner:
+                self.kwin_owner = cur_owner or None
+                self.kwin_owner_changed = True
+                return False
+            return True
+        except (OSError, ValueError):
+            self.kwin_owner_changed = True
+            return False
+        finally:
+            if self._sock is not None:
+                try:
+                    self._sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def pop_pending_snapshots(self) -> list[str]:
+        if not self._pending_snapshots:
+            return []
+        out = list(self._pending_snapshots)
+        self._pending_snapshots.clear()
+        return out
+
     def recv_once(self) -> str | None:
+        if self._pending_snapshots:
+            return self._pending_snapshots.pop(0)
         if self._sock is None:
             raise ConnectionError("D-Bus observer is not connected")
         msg = read_dbus_message(self._sock)
@@ -553,9 +620,13 @@ class DbusKWinObserver:
             self._sock = None
         self.unique_name = None
         self.kwin_owner = None
+        self._pending_snapshots.clear()
 
 
-def run_dbus_observer(bus_path: str) -> int:
+def run_dbus_observer(
+    bus_path: str,
+    owner_check_interval: float = KWIN_OBSERVER_OWNER_POLL_SECONDS,
+) -> int:
     """Subprocess entrypoint: own org.aurorasilicon.QosObserver and stream verified KWin snapshots."""
     obs = DbusKWinObserver(bus_path)
     if not obs.connect():
@@ -563,15 +634,42 @@ def run_dbus_observer(bus_path: str) -> int:
     try:
         sys.stdout.write(json.dumps({"ready": True, "kwin_owner": obs.kwin_owner}) + "\n")
         sys.stdout.flush()
+        last_owner_check = time.monotonic()
         while True:
-            payload = obs.recv_once()
-            if payload is not None:
-                sys.stdout.write(json.dumps({"snapshot": payload}) + "\n")
+            for pending in obs.pop_pending_snapshots():
+                sys.stdout.write(json.dumps({"snapshot": pending}) + "\n")
                 sys.stdout.flush()
+            fd = obs.fileno()
+            if fd is None:
+                break
+            timeout = None
+            if owner_check_interval > 0:
+                rem = (last_owner_check + owner_check_interval) - time.monotonic()
+                timeout = max(0.05, rem)
+            rlist, _, _ = select.select([fd], [], [], timeout)
+            if rlist:
+                payload = obs.recv_once()
+                if obs.kwin_owner_changed:
+                    # KWin exited or restarted: exit so KWinAdapter reconnects, refreshes
+                    # compositor_pid, and reloads aurora-qos-observer.js into the new KWin.
+                    break
+                if payload is not None:
+                    sys.stdout.write(json.dumps({"snapshot": payload}) + "\n")
+                    sys.stdout.flush()
+            now = time.monotonic()
+            if owner_check_interval > 0 and (now - last_owner_check) >= owner_check_interval:
+                last_owner_check = now
+                ok = obs.verify_kwin_owner()
+                for pending in obs.pop_pending_snapshots():
+                    sys.stdout.write(json.dumps({"snapshot": pending}) + "\n")
+                    sys.stdout.flush()
+                if not ok or obs.kwin_owner_changed:
+                    break
     except (OSError, ValueError, KeyboardInterrupt):
         return 0
     finally:
         obs.close()
+    return 0
 
 
 def verify_kwin_script_path(
@@ -666,6 +764,12 @@ def parse_kwin_payload(
             )
         )
 
+    if focused_pid is None:
+        raw_focused = data.get("focused_pid")
+        if isinstance(raw_focused, int) and not isinstance(raw_focused, bool) and raw_focused > 0:
+            if expected_uid is None or is_pid_owned_by_uid(raw_focused, expected_uid, proc_root=proc_root):
+                focused_pid = raw_focused
+
     return DesktopSnapshot(
         adapter="kwin",
         compositor_pid=compositor_pid,
@@ -708,6 +812,8 @@ class KWinAdapter(CompositorAdapter):
         compositor_pid: int | None = None,
         proc_root: str = "/proc",
         startup_grace: float = KWIN_STARTUP_GRACE_SECONDS,
+        snapshot_max_age: float = KWIN_SNAPSHOT_MAX_AGE_SECONDS,
+        owner_check_interval: float = KWIN_OWNER_CHECK_INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         run_fn=subprocess.run,
         popen_fn=subprocess.Popen,
@@ -720,6 +826,8 @@ class KWinAdapter(CompositorAdapter):
         self.compositor_pid = compositor_pid
         self.proc_root = proc_root
         self._startup_grace = max(0.0, float(startup_grace))
+        self._snapshot_max_age = max(0.0, float(snapshot_max_age))
+        self._owner_check_interval = max(0.0, float(owner_check_interval))
         self._clock = clock
         self._run = run_fn
         self._popen = popen_fn
@@ -729,7 +837,12 @@ class KWinAdapter(CompositorAdapter):
         self._latest: DesktopSnapshot | None = None
         self._script_id: int | None = None
         self._observer_ready: bool = False
+        self._kwin_owner: str | None = None
         self._connected_at: float = 0.0
+        self._last_snapshot_at: float = 0.0
+        self._last_owner_check_at: float = 0.0
+        self._received_any_snapshot: bool = False
+        self._has_js_heartbeat: bool | None = None
 
     def _user_env(self) -> dict[str, str]:
         return {
@@ -801,13 +914,15 @@ class KWinAdapter(CompositorAdapter):
             pass
         self._monitor_proc = proc
         self._observer_ready = False
+        self._kwin_owner = None
+        self._received_any_snapshot = False
+        self._has_js_heartbeat = None
 
-        # Wait briefly for the helper to own org.aurorasilicon.QosObserver (if alive).
-        if not self._wait_observer_ready(timeout=1.5):
-            # If the helper exited immediately, abort cleanly.
-            if self._monitor_proc is None or self._monitor_proc.poll() is not None:
-                self.close()
-                return False
+        # Require the observer readiness handshake (including verified org.kde.KWin owner)
+        # before loading the KWin script; abort cleanly if the helper fails or hangs.
+        if not self._wait_observer_ready(timeout=1.5) or not self._kwin_owner:
+            self.close()
+            return False
 
         # Unload any stale instance, then load and run the static observer script.
         try:
@@ -862,6 +977,7 @@ class KWinAdapter(CompositorAdapter):
 
         self._script_id = script_id
         self._connected_at = self._clock()
+        self._last_owner_check_at = self._connected_at
         self.poll_events(timeout=min(0.2, self._startup_grace) if self._startup_grace > 0 else 0.0)
         return True
 
@@ -877,6 +993,117 @@ class KWinAdapter(CompositorAdapter):
         if self._monitor_proc.poll() is not None:
             return False
         return (self._clock() - self._connected_at) < self._startup_grace
+
+    def had_initial_snapshot(self) -> bool:
+        return self._received_any_snapshot
+
+    def _verify_kwin_liveness(self) -> bool:
+        """Independently verify org.kde.KWin bus owner and script loaded state."""
+        if not self._kwin_owner:
+            return False
+        try:
+            owner_res = self._call_user_busctl(
+                [
+                    "call",
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetNameOwner",
+                    "s",
+                    KWIN_BUS_NAME,
+                ],
+                timeout=1.5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if owner_res.returncode != 0:
+            return False
+        out = (owner_res.stdout or "").strip()
+        if not out.startswith("s "):
+            return False
+        owner = out[2:].strip().strip('"')
+        if owner != self._kwin_owner:
+            return False
+
+        try:
+            loaded_res = self._call_user_busctl(
+                [
+                    "call",
+                    KWIN_BUS_NAME,
+                    "/Scripting",
+                    "org.kde.kwin.Scripting",
+                    "isScriptLoaded",
+                    "s",
+                    KWIN_SCRIPT_PLUGIN_NAME,
+                ],
+                timeout=1.5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if loaded_res.returncode != 0:
+            return False
+        return (loaded_res.stdout or "").strip() == "b true"
+
+    def _load_and_run_script(self) -> int | None:
+        try:
+            self._call_user_busctl(
+                ["call", KWIN_BUS_NAME, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s", KWIN_SCRIPT_PLUGIN_NAME]
+            )
+            res = self._call_user_busctl(
+                [
+                    "call",
+                    KWIN_BUS_NAME,
+                    "/Scripting",
+                    "org.kde.kwin.Scripting",
+                    "loadScript",
+                    "ss",
+                    self.script_path,
+                    KWIN_SCRIPT_PLUGIN_NAME,
+                ]
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+        if res.returncode != 0:
+            return None
+
+        parts = (res.stdout or "").strip().split()
+        if len(parts) < 2 or parts[0] != "i":
+            return None
+        try:
+            script_id = int(parts[1])
+        except ValueError:
+            return None
+        if script_id < 0:
+            return None
+
+        try:
+            run_res = self._call_user_busctl(
+                ["call", KWIN_BUS_NAME, f"/Scripting/Script{script_id}", "org.kde.kwin.Script", "run"]
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+        if run_res.returncode != 0:
+            return None
+        return script_id
+
+    def _request_fresh_snapshot(self) -> bool:
+        """Explicitly reload the KWin observer script to obtain a fresh snapshot when QTimer heartbeat is absent."""
+        if not self._verify_kwin_liveness():
+            return False
+        script_id = self._load_and_run_script()
+        if script_id is None:
+            return False
+        self._script_id = script_id
+        prev_snap_at = self._last_snapshot_at
+        deadline = time.monotonic() + 0.5
+        while self._monitor_proc is not None and self._last_snapshot_at == prev_snap_at:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            self.poll_events(timeout=min(rem, 0.1))
+        return self._monitor_proc is not None and self._last_snapshot_at > prev_snap_at
 
     def poll_events(self, timeout: float = 0.0) -> bool:
         fd = self.fileno()
@@ -925,8 +1152,17 @@ class KWinAdapter(CompositorAdapter):
                 continue
             kind, val = parsed
             if kind == "ready":
-                self._observer_ready = True
+                if isinstance(val, str) and val:
+                    self._kwin_owner = val
+                    self._observer_ready = True
             elif kind == "snapshot":
+                hb_flag: bool | None = None
+                try:
+                    raw_obj = json.loads(val)
+                    if isinstance(raw_obj, dict) and isinstance(raw_obj.get("heartbeat"), bool):
+                        hb_flag = raw_obj["heartbeat"]
+                except (ValueError, RecursionError):
+                    hb_flag = None
                 snap = parse_kwin_payload(
                     val,
                     compositor_pid=self.compositor_pid,
@@ -935,6 +1171,10 @@ class KWinAdapter(CompositorAdapter):
                 )
                 if snap is not None:
                     self._latest = snap
+                    self._last_snapshot_at = self._clock()
+                    self._received_any_snapshot = True
+                    if hb_flag is not None:
+                        self._has_js_heartbeat = hb_flag
                     updated = True
 
         return updated
@@ -946,6 +1186,22 @@ class KWinAdapter(CompositorAdapter):
         if self._monitor_proc is None or self._monitor_proc.poll() is not None:
             self.close()
             return None
+        if self._latest is None:
+            return None
+        now = self._clock()
+        if self._snapshot_max_age > 0 and (now - self._last_snapshot_at) >= self._snapshot_max_age:
+            # If the JS script explicitly reported QTimer heartbeat unavailable, attempt one
+            # explicit fresh-snapshot reload before invalidating; otherwise invalidate immediately.
+            if self._has_js_heartbeat is False and self._request_fresh_snapshot():
+                self._last_owner_check_at = self._clock()
+                return self._latest
+            self.close()
+            return None
+        if self._owner_check_interval > 0 and (now - self._last_owner_check_at) >= self._owner_check_interval:
+            self._last_owner_check_at = now
+            if not self._verify_kwin_liveness():
+                self.close()
+                return None
         return self._latest
 
     def close(self) -> None:
@@ -987,4 +1243,8 @@ class KWinAdapter(CompositorAdapter):
         self._buf.clear()
         self._latest = None
         self._observer_ready = False
+        self._kwin_owner = None
         self._connected_at = 0.0
+        self._last_snapshot_at = 0.0
+        self._last_owner_check_at = 0.0
+        self._has_js_heartbeat = None

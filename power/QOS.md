@@ -26,7 +26,64 @@ highest-priority / lowest-numbered tier always wins):
 | **Tier 0 (Hard Shield)** | Kernel threads, `systemd`, D-Bus, PipeWire, WirePlumber, portals, display compositors, `aurora-*` (including 15-char truncated `/proc/<pid>/comm` names), and any thread running `SCHED_FIFO` / `SCHED_RR` / `SCHED_DEADLINE` / `SCHED_IDLE` / `SCHED_EXT` | Never modified or demoted. |
 | **Tier 1 (Focused)** | Active focused window (or active interactive `app-*.scope` in fallback mode) | Immediate (`< 5 ms`) promotion: `cpu.weight=200`, `io.weight=default 200`, ancestor-guarded `memory.low` (restoring the saved original on exit), and `uclamp.min` (`256` on AC, `128` on battery, **`0` in `power-saver`**). |
 | **Tier 2 (Neutral)** | Non-focused visible windows, pinned/sticky windows, active PipeWire audio streams (including Flatpak clients resolved via `pipewire.sec.pid`), and all non-focused apps when the adapter lacks visibility data | Restored to original scheduler, I/O, and cgroup baselines. |
-| **Tier 3 (Hidden)** | Unfocused, non-visible, non-pinned, non-audio windows **only** when `has_visibility=True`, after a **1.5 s grace period** | Work-conserving demotion: `SCHED_BATCH`, `nice >= 10`, `IOPRIO_CLASS_IDLE`, `cpu.weight=20`, `io.weight=default 20`, and XNU App Nap-style `/proc/<tid>/timerslack_ns` coalescing (`50 ms` on AC, `100 ms` on battery/`power-saver`, matching XNU `timer_coalesce_bg_ns_max = 100 ms`, saved and restored cleanly). Applies smart E-core `uclamp.max` **only** when the foreground is busy or on battery, exempting hidden terminals on AC power (`terminal_ac_exempt = on`) and skipping cgroup `cpu.uclamp.max` whenever any member thread is RT/DEADLINE. |
+| **Tier 3 (Hidden)** | Unfocused, non-visible, non-pinned, non-audio windows **only** when `has_visibility=True`, after a **1.5 s grace period** | Sets `cpu.weight=20` and `io.weight=default 20`. Applies smart E-core `uclamp.max` **only** when the foreground is busy or on battery, exempting hidden terminals on AC power (`terminal_ac_exempt = on`) and skipping cgroup `cpu.uclamp.max` whenever any member thread is RT/DEADLINE. |
+
+Per-thread Tier-3 demotion and timer coalescing are separate options, both
+off by default. With `tier3_thread_demotion = on`, eligible threads receive
+`IOPRIO_CLASS_IDLE`, `SCHED_BATCH` and nice of at least `+10`. When both
+scheduler fields change, a single `sched_setattr` prevents a worker from
+inheriting a partial change. Aurora reads `se.custom_slice` and `se.slice`
+from `/proc/<tid>/sched` to preserve application-defined fair slices and
+keep default slices tracking the kernel. If this information is unavailable,
+including on older kernels, Aurora skips new two-field scheduler demotions.
+It can still lower I/O priority, switch a thread already at nice `+10` or
+higher to `SCHED_BATCH`, or increase the nice value of an existing
+`SCHED_BATCH` thread.
+
+When Aurora changed only the policy, it preserves a later increase in
+nice while restoring `SCHED_NORMAL`. This also applies to new workers
+when the original threads agree on the policy to restore. If more than
+one thread could have passed that nice value to a worker, Aurora
+restores I/O priority only when the possible sources agree on it.
+For example, two sources can both have used BE/4 even if only one
+originally used `SCHED_BATCH`. In that case the worker keeps
+`SCHED_BATCH` and regains BE/4.
+
+Linux copies scheduling settings before assigning a worker's start time.
+Aurora records each new worker's policy and nice when it restores the
+parent. If a worker already had the restored settings at that point,
+Aurora respects any later choice it makes.
+
+Aurora checks the task list after I/O restoration and confirms a quiet
+scan once, including on older kernels where only I/O priority changed.
+It records workers that still match the demotion and checks them before
+the next change to the application's QoS. This works even if the window
+loses focus, becomes hidden again or closes while the application keeps
+running. At shutdown Aurora checks the workers in its task snapshot. It
+passes the remaining rules, the process generation and user, and the
+identities of workers already checked to the next service instance.
+
+For a worker first seen after every release scan, Linux provides no
+reliable way to tell a delayed fork from a later independent choice.
+Aurora follows its earlier foreground behavior for this ambiguity. A
+matching `SCHED_BATCH` and nice pair can be reversed together with its
+matching idle I/O priority, even if the application selected them.
+
+When the kernel cannot report custom slice ownership, Aurora skips
+the combined scheduler change. It records the scheduler settings a
+worker would inherit from each source that received only an I/O
+demotion. It checks policy, nice, the cleared reset-on-fork flag and
+the effective slice when known. If the parent resets on fork, the child
+gets the kernel default slice, which can differ from the parent's.
+For a matching worker with idle I/O, Aurora restores the original I/O
+priority if the source is unambiguous.
+This can reverse a worker's independent choice of idle I/O if Aurora
+never observed that worker before the choice. Both checks are limited
+to the next reconciliation of the same process generation.
+
+With `tier3_timerslack = on`, Tier 3 requests `50 ms` timer slack on AC and
+`100 ms` on battery or in `power-saver`. Linux copies timer slack into a
+new worker's default, which cannot be restored through procfs.
 
 Every Tier-3 thread receives a live `sched_getattr` recheck immediately before
 demotion so threads that self-promoted to RT or `SCHED_IDLE` are never
@@ -42,7 +99,7 @@ component without competing writers:
 | **`aurora-power-budget`** | `scaling_max_freq`, `apple-clpc` platform profile | `scaling_max_freq`, `scaling_governor` |
 | **`aurora-power-modes`** | `kernel.sched_util_clamp_min_rt_default`, `pcie_aspm`, `kernel.sched_energy_aware`, secondary cluster hotplug, other `platform-profile` handlers | `sched_util_clamp_min_rt_default`, `sched_energy_aware`, `workqueue/cpumask`, `sched_bore` |
 | **`gamemode.ini`** | `schedutil` governor default, P-core affinity pinning for opted-in apps | `sched_setaffinity`, `scaling_governor` |
-| **`aurora-qos`** | Per-thread `sched_setattr` (`SCHED_BATCH`/nice/uclamp) and `ioprio_set`, per-app `app-*.scope`/`service` cgroup v2 weights/uclamp/ancestor-guarded `memory.low`, optional safe compositor `SCHED_RR` | Never touches any knob in the rows above and never sets `RLIMIT_RTTIME` |
+| **`aurora-qos`** | Per-thread `sched_setscheduler`, `setpriority`, `sched_setattr` and `ioprio_set`, per-app `app-*.scope`/`service` cgroup v2 weights/uclamp/ancestor-guarded `memory.low`, optional safe compositor `SCHED_RR` | Never touches any knob in the rows above and never sets `RLIMIT_RTTIME` |
 
 In `power-saver` mode (read-only from `tuned-ppd` / `power-profiles-daemon`),
 `aurora-qos` zeroes Tier-1 `uclamp.min` and compositor RT `uclamp_min` so it
@@ -103,7 +160,8 @@ All defaults apply when `/etc/aurora/qos.conf` is absent or commented out:
 #compositor_rt = auto                # auto | off
 #memory_low = on                     # on | off
 #tier3_ecore_cap = auto              # auto | off
-#tier3_timerslack = auto             # auto | off
+#tier3_timerslack = off              # on | off (auto also leaves it off)
+#tier3_thread_demotion = off         # on | off
 #background_slice_ecore_cap = auto   # auto (battery/power-saver) | on | off
 #terminal_ac_exempt = on             # on | off
 #adapter = auto                      # auto | hyprland | sway | niri | kwin | gnome | fallback
