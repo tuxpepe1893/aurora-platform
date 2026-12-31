@@ -43,12 +43,14 @@ bottleneck (see GpuHeadroom).  This needs no energy model.
 """
 
 import atexit
+import errno
 import glob
 import json
 import math
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -74,11 +76,24 @@ PLATFORM_NAMES = {
     'balanced': ('balanced',),
     'performance': ('performance', 'balanced'),
 }
+VALID_PROFILES = frozenset(PLATFORM_NAMES)
 UNBOUNDED = 2147483647  # kHz: removes the user maximum request
 PERIOD = 0.1            # seconds: macOS's Low Power Mode budget window
 RAISE_PERIODS = 2       # periods a higher cap must persist before it is applied
-IDLE_RECHECK = 30.0     # seconds between profile re-reads while not capping, only without busctl
+IDLE_RECHECK = 30.0     # seconds between profile re-reads without busctl
 RELEASE_RETRY = 2.0     # seconds between attempts to drop a cap the kernel refused to drop
+KERNEL_RETRY_INITIAL = 2.0    # initial backoff before retrying a failed kernel handler transition
+KERNEL_RELEASE_TIMEOUT = 1.0  # bounded cleanup retry window when releasing kernel handlers at stop
+KERNEL_RELEASE_RETRY = 0.05   # interval between shutdown kernel handler release retries
+CPU_RELEASE_TIMEOUT = 1.0     # bounded cleanup retry window when releasing cpufreq caps at stop
+CPU_RELEASE_RETRY = 0.05      # interval between shutdown cpufreq release retries
+MONITOR_RETRY_INITIAL = 1.0   # initial backoff before retrying a missing/exited busctl monitor
+MONITOR_RETRY_MAX = 60.0      # maximum monitor recreation backoff
+DISCOVERY_RETRY_INITIAL = 2.0 # initial backoff before retrying a failed async profile discovery
+REAP_POLL_INTERVAL = 0.05     # non-blocking poll cadence for exiting/reaping child processes
+MAX_MONITOR_READ_PER_TICK = 4096
+MAX_MONITOR_LINE = 65536
+PROFILE_QUERY_TIMEOUT = 5.0   # per-provider timeout for non-blocking profile discovery
 PPD = (
     ('org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles'),
     ('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles'),
@@ -129,30 +144,178 @@ def platform_value(profile, choices):
     return None
 
 
+class _DeviceIdentityChanged(Exception):
+    """Raised when a platform-profile handler changes identity mid-operation."""
+
+
 class KernelHandlers:
     """The kernel platform-profile handlers that budget power-saver themselves."""
 
     def __init__(self, root=PLATFORM_PROFILE):
         self.root = root
-        self.said = {}      # device: the last thing logged about it
-        self.wrote = {}     # device: the value this daemon wrote and it still reads
+        self.said = {}          # device: the last thing logged about it
+        self.wrote = {}         # device: authoritative/pending value owned by this daemon
+        self._confirmed = {}    # device: last readback-confirmed value owned by this daemon
+        self._pending = {}      # device: unverified value written before readback completed
+        self._identities = {}   # device: (name, real_base, base_stat_id, profile_stat_id)
+        self.failed = {}        # device: target value that failed or read back mismatched
+        self._enum_failed = False
+
+    @property
+    def needs_retry(self):
+        return bool(self.failed or self._enum_failed)
+
+    def _open_pinned_dir(self, dev):
+        """Open canonical device directory with O_DIRECTORY|O_NOFOLLOW; return (dfd, real_base, dir_id)."""
+        base = os.path.join(self.root, dev)
+        real_base = os.path.realpath(base)
+        dfd = os.open(real_base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st_base = os.fstat(dfd)
+        except OSError:
+            os.close(dfd)
+            raise
+        return dfd, real_base, (st_base.st_dev, st_base.st_ino)
+
+    def _read_attr_in_dir(self, dfd, filename, full_path):
+        """Read an attribute relative to pinned directory fd @dfd (no symlink follow)."""
+        def _opener(_p, flags):
+            return os.open(filename, (flags & ~os.O_CREAT) | os.O_NOFOLLOW, dir_fd=dfd)
+        with open(full_path, 'r', opener=_opener) as f:
+            st = os.fstat(f.fileno()) if hasattr(f, 'fileno') else None
+            text = f.read().strip()
+        prof_id = (st.st_dev, st.st_ino) if st is not None else None
+        return text, prof_id
+
+    def _pin_and_inspect(self, dev):
+        """Pin @dev directory fd and read name, choices, and profile relative to it.
+
+        Returns (dfd, name, choices, now_val, cur_id). Caller MUST close dfd.
+        """
+        base = os.path.join(self.root, dev)
+        dfd, real_base, dir_id = self._open_pinned_dir(dev)
+        try:
+            name, _ = self._read_attr_in_dir(dfd, 'name', os.path.join(base, 'name'))
+            choices_txt, _ = self._read_attr_in_dir(dfd, 'choices', os.path.join(base, 'choices'))
+            now_val, prof_id = self._read_attr_in_dir(dfd, 'profile', os.path.join(base, 'profile'))
+            cur_id = (name, real_base, dir_id, prof_id)
+            return dfd, name, choices_txt.split(), now_val, cur_id
+        except BaseException:
+            os.close(dfd)
+            raise
+
+    def _write_profile_in_dir(self, dfd, dev, value, expected_id):
+        """Write @value to 'profile' relative to pinned @dfd after fstat() validation.
+
+        Never uses O_CREAT or pre-check O_TRUNC; validates the opened profile fd
+        inode, pinned driver name, and live directory identity BEFORE truncating
+        or writing a single byte through that same descriptor.
+        """
+        base = os.path.join(self.root, dev)
+        path = os.path.join(base, 'profile')
+
+        opened_fd = [None]
+
+        def _opener(_p, _flags):
+            fd = os.open('profile', os.O_WRONLY | os.O_NOFOLLOW, dir_fd=dfd)
+            opened_fd[0] = fd
+            return fd
+
+        with open(path, 'w', opener=_opener) as f:
+            fd = f.fileno() if hasattr(f, 'fileno') else opened_fd[0]
+            if fd is not None:
+                st_w = os.fstat(fd)
+                if expected_id[3] is not None and (st_w.st_dev, st_w.st_ino) != expected_id[3]:
+                    raise _DeviceIdentityChanged('profile inode changed before write')
+                live_real = os.path.realpath(base)
+                try:
+                    st_live = os.stat(live_real)
+                except FileNotFoundError:
+                    raise _DeviceIdentityChanged('device directory disappeared before write')
+                if live_real != expected_id[1] or (st_live.st_dev, st_live.st_ino) != expected_id[2]:
+                    raise _DeviceIdentityChanged('device directory replaced before write')
+                cur_name, _ = self._read_attr_in_dir(dfd, 'name', os.path.join(base, 'name'))
+                if cur_name != expected_id[0] or cur_name not in KERNEL_HANDLERS:
+                    raise _DeviceIdentityChanged('device driver changed before write')
+                if stat.S_ISREG(st_w.st_mode) and st_w.st_size > 0:
+                    try:
+                        os.ftruncate(fd, 0)
+                    except OSError:
+                        pass
+            f.write(value)
+
+    def _owned_values(self, dev):
+        vals = set()
+        for store in (self._confirmed, self._pending, self.wrote):
+            v = store.get(dev)
+            if v is not None:
+                vals.add(v)
+        return vals
+
+    def _clear_ownership(self, dev):
+        self.wrote.pop(dev, None)
+        self._confirmed.pop(dev, None)
+        self._pending.pop(dev, None)
+        self._identities.pop(dev, None)
+
+    def _sync_wrote(self, dev):
+        val = self._confirmed.get(dev)
+        pend = self._pending.get(dev)
+        if pend is not None and (val is None or pend != 'balanced'):
+            self.wrote[dev] = pend
+        elif val is not None:
+            self.wrote[dev] = val
+        elif pend is not None:
+            self.wrote[dev] = pend
+        else:
+            self.wrote.pop(dev, None)
+            self._identities.pop(dev, None)
 
     def devices(self):
-        """[(device, name, choices)] for each such handler present now."""
+        """[(device, name, choices)] for each such handler present now.
+
+        Distinguishes confirmed disappearance from incomplete per-device
+        attribute inspection (setting _enum_failed=True when an existing device
+        directory is missing required attributes like name/choices/profile).
+        """
         out = []
+        self._enum_failed = False
         try:
             devices = sorted(os.listdir(self.root))
-        except OSError:
+        except FileNotFoundError:
+            return out
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                self._enum_failed = True
             return out
         for dev in devices:
             base = os.path.join(self.root, dev)
             try:
                 name = read(os.path.join(base, 'name'))
-                choices = read(os.path.join(base, 'choices')).split()
-            except OSError:
+            except FileNotFoundError:
+                if os.path.exists(base):
+                    self._enum_failed = True
                 continue
-            if name in KERNEL_HANDLERS:
-                out.append((dev, name, choices))
+            except OSError as e:
+                if e.errno != errno.ENOENT or os.path.exists(base):
+                    self._enum_failed = True
+                continue
+            if name not in KERNEL_HANDLERS:
+                continue
+            try:
+                choices = read(os.path.join(base, 'choices')).split()
+                if not os.path.exists(os.path.join(base, 'profile')):
+                    self._enum_failed = True
+                    continue
+            except FileNotFoundError:
+                if os.path.exists(base):
+                    self._enum_failed = True
+                continue
+            except OSError as e:
+                if e.errno != errno.ENOENT or os.path.exists(base):
+                    self._enum_failed = True
+                continue
+            out.append((dev, name, choices))
         return out
 
     def say(self, dev, msg):
@@ -164,62 +327,208 @@ class KernelHandlers:
         """Give each handler the profile.
 
         Returns ({device: the profile it reads back}, the name of a handler
-        that now holds power-saver, or None).  A handler is written only when
-        it reads something other than the profile's value, and never for an
-        unknown profile (the profile daemon is not up yet).
+        that now holds power-saver, or None).  Pins each device directory and
+        validates driver name + opened descriptor fstat() identity before
+        writing so mid-operation replacement cannot redirect writes. Records
+        failed, mismatched, or temporarily missing-choice transitions in
+        self.failed so callers schedule bounded retries.
         """
         state, held = {}, None
         if profile not in PLATFORM_NAMES:
+            # Preserve any startup _enum_failed flag while profile is unknown.
             return state, held
-        for dev, name, choices in self.devices():
-            path = os.path.join(self.root, dev, 'profile')
-            value = platform_value(profile, choices)
+        self.failed = {}
+        self._enum_failed = False
+        for dev, _enum_name, _enum_choices in self.devices():
+            dfd = None
+            name = _enum_name
+            value = None
             try:
-                now = read(path)
+                dfd, name, choices, now, cur_id = self._pin_and_inspect(dev)
+                if name not in KERNEL_HANDLERS:
+                    # Handler was replaced with an unsupported driver after enumeration!
+                    self._clear_ownership(dev)
+                    self._enum_failed = True
+                    continue
+                if dev in self._identities and self._identities[dev] != cur_id:
+                    # Same-path device replacement: drop prior device's ownership.
+                    self._clear_ownership(dev)
+                # Resolve any earlier ambiguous write against the current readback.
+                if dev in self._pending or dev in self._confirmed or dev in self.wrote:
+                    if now in self._owned_values(dev):
+                        self._confirmed[dev] = now
+                        self._pending.pop(dev, None)
+                        self._identities[dev] = cur_id
+                        self._sync_wrote(dev)
+                    else:
+                        self._clear_ownership(dev)
+                value = platform_value(profile, choices)
                 if value is not None and now != value:
-                    with open(path, 'w') as f:
-                        f.write(value)
-                    now = read(path)
+                    # Record write intent separately from last confirmed owned
+                    # value so a readback EIO after an ignored write never loses
+                    # confirmed ownership (e.g. 'low-power') OR the new write.
+                    self._pending[dev] = value
+                    self._identities[dev] = cur_id
+                    self._sync_wrote(dev)
+                    try:
+                        self._write_profile_in_dir(dfd, dev, value, cur_id)
+                    except _DeviceIdentityChanged:
+                        self._clear_ownership(dev)
+                        self._enum_failed = True
+                        continue
+                    except OSError:
+                        self._pending.pop(dev, None)
+                        self._sync_wrote(dev)
+                        raise
+                    now, rb_prof_id = self._read_attr_in_dir(dfd, 'profile', os.path.join(self.root, dev, 'profile'))
+                    if cur_id[3] is not None and rb_prof_id != cur_id[3]:
+                        self._clear_ownership(dev)
+                        self._enum_failed = True
+                        continue
+                    self._pending.pop(dev, None)
                     if now == value:
-                        self.wrote[dev] = value
-                if self.wrote.get(dev) != now:
-                    # Someone else set it since (or nobody wrote it here).
-                    self.wrote.pop(dev, None)
+                        self._confirmed[dev] = value
+                        self._identities[dev] = cur_id
+                        self._sync_wrote(dev)
+                    else:
+                        if self._confirmed.get(dev) != now:
+                            self._clear_ownership(dev)
+                        else:
+                            self._sync_wrote(dev)
+                        self.failed[dev] = value
+            except _DeviceIdentityChanged:
+                self._clear_ownership(dev)
+                self._enum_failed = True
+                continue
             except OSError as e:
                 self.say(dev, '%s (%s): cannot set %s for %s: %s' % (name, dev, value, profile, e))
+                if value is not None or dev in self._confirmed:
+                    self.failed[dev] = value if value is not None else profile
+                else:
+                    # Retry inspection even if the enumerated device disappeared
+                    # mid-scan. The next enumeration can confirm its absence.
+                    self._enum_failed = True
                 continue
+            finally:
+                if dfd is not None:
+                    try:
+                        os.close(dfd)
+                    except OSError:
+                        pass
             state[dev] = now
             if value is None:
                 self.say(dev, '%s (%s) offers nothing for %s (choices: %s); left at %s' % (
                     name, dev, profile, ' '.join(choices), now))
+                if dev in self._confirmed and self._confirmed[dev] != 'balanced':
+                    # Daemon still owns a non-default ceiling (e.g. 'low-power')
+                    # while the requested transition/release choice is temporarily
+                    # absent from choices -> keep retrying until reconciled!
+                    self.failed[dev] = profile
             elif now != value:
                 self.say(dev, '%s (%s) reads %s after %s was written for %s' % (name, dev, now, value, profile))
+                self.failed[dev] = value
             else:
                 self.say(dev, '%s (%s): %s for %s' % (name, dev, value, profile))
                 if profile == 'power-saver' and held is None:
                     held = name
         return state, held
 
-    def release(self):
+    def release(self, deadline=None, retry_interval=KERNEL_RELEASE_RETRY):
         """Put each handler this daemon set back to balanced, the kernel's
         default, so that no ceiling outlives the daemon.
 
-        A handler that reads something else than what was written here has
-        another writer (power-profiles-daemon, a user) and is left alone.
+        Pins the device directory fd and validates opened profile descriptor
+        fstat() identity immediately before writing so mid-operation replacement
+        can never be written. Retains unresolved entries (including owned
+        handlers temporarily lacking a 'balanced' choice) until restoration
+        succeeds or @deadline expires, and returns unresolved {dev: val}.
         """
-        for dev, value in sorted(self.wrote.items()):
-            path = os.path.join(self.root, dev, 'profile')
-            try:
-                name = read(os.path.join(self.root, dev, 'name'))
-                choices = read(os.path.join(self.root, dev, 'choices')).split()
-                if value == 'balanced' or 'balanced' not in choices or read(path) != value:
+        attempts = 0
+        max_attempts = 64
+        while True:
+            tracked = sorted(set(self.wrote) | set(self._confirmed) | set(self._pending))
+            if not tracked:
+                break
+            attempts += 1
+            rem_confirmed = {}
+            rem_pending = {}
+            rem_wrote = {}
+            rem_ids = {}
+            for dev in tracked:
+                owned_vals = self._owned_values(dev)
+                saved_id = self._identities.get(dev)
+                dfd = None
+                try:
+                    dfd, name, choices, cur, cur_id = self._pin_and_inspect(dev)
+                    if name not in KERNEL_HANDLERS:
+                        continue
+                    if saved_id is not None and cur_id != saved_id:
+                        # Replacement device at same path (even with same driver name):
+                        # never touch it and discard stale ownership.
+                        continue
+                    if cur not in owned_vals:
+                        # Another writer owns it now.
+                        continue
+                    if cur == 'balanced':
+                        continue
+                    if 'balanced' not in choices:
+                        log('%s (%s): balanced missing from choices (%s) while holding %s at stop' % (
+                            name, dev, ' '.join(choices), cur))
+                        rem_confirmed[dev] = cur
+                        rem_wrote[dev] = cur
+                        rem_ids[dev] = saved_id if saved_id is not None else cur_id
+                        continue
+                    target_id = saved_id if saved_id is not None else cur_id
+                    self._write_profile_in_dir(dfd, dev, 'balanced', target_id)
+                    after, rb_prof_id = self._read_attr_in_dir(dfd, 'profile', os.path.join(self.root, dev, 'profile'))
+                    if target_id[3] is not None and rb_prof_id != target_id[3]:
+                        continue
+                    if after != 'balanced':
+                        log('%s (%s): reads %s after writing balanced at stop' % (name, dev, after))
+                        keep_val = after if after in owned_vals else cur
+                        rem_confirmed[dev] = keep_val
+                        rem_wrote[dev] = keep_val
+                        rem_ids[dev] = target_id
+                        continue
+                    log('%s (%s): back to balanced at stop' % (name, dev))
+                except _DeviceIdentityChanged:
+                    # Device replaced mid-release: discard stale ownership and never write.
                     continue
-                with open(path, 'w') as f:
-                    f.write('balanced')
-                log('%s (%s): back to balanced at stop' % (name, dev))
-            except OSError as e:
-                log('%s: cannot put balanced back at stop: %s' % (dev, e))
-        self.wrote = {}
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    if e.errno == errno.ENOENT:
+                        continue
+                    log('%s: cannot put balanced back at stop: %s' % (dev, e))
+                    if dev in self._confirmed:
+                        rem_confirmed[dev] = self._confirmed[dev]
+                    if dev in self._pending:
+                        rem_pending[dev] = self._pending[dev]
+                    fallback_val = self._confirmed.get(dev) or self._pending.get(dev) or self.wrote.get(dev)
+                    if fallback_val is not None:
+                        rem_wrote[dev] = fallback_val
+                    if saved_id is not None:
+                        rem_ids[dev] = saved_id
+                finally:
+                    if dfd is not None:
+                        try:
+                            os.close(dfd)
+                        except OSError:
+                            pass
+            self._confirmed = rem_confirmed
+            self._pending = rem_pending
+            self.wrote = rem_wrote
+            self._identities = rem_ids
+            if not (self.wrote or self._confirmed or self._pending) or deadline is None or attempts >= max_attempts:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(retry_interval, rem))
+        if self.wrote:
+            log('kernel handlers unresolved at stop: %s' % ', '.join(
+                '%s=%s' % (dev, val) for dev, val in sorted(self.wrote.items())))
+        return dict(self.wrote)
 
 
 def be_ints(raw, width):
@@ -274,25 +583,30 @@ def energy_model(cpu, dt_root=DT_ROOT, sysfs=SYSFS_CPU):
     return model or None
 
 
-class Policy:
-    """A cpufreq policy (one cluster) and this daemon's maximum frequency request on it."""
+class SharedPolicyWriter:
+    """Single authoritative writer for one cpufreq policy's scaling_max_freq.
+
+    Multiple controllers (CPU budget and GPU headroom) can target the same
+    policy path. Each controller owns a named request; this writer resolves the
+    effective cap and owns the single kernel-written state so:
+      - a signal interrupting even the very first write immediately finds and
+        releases the registered/in-flight request, and
+      - a delayed release retry from one controller never clears or
+        desynchronizes another controller's active cap or cached membership.
+    """
 
     def __init__(self, path):
         self.path = path
         self.name = os.path.basename(path)
-        self.cpus = [int(c) for c in read(os.path.join(path, 'related_cpus')).split()]
-        self.fmin = int(read(os.path.join(path, 'cpuinfo_min_freq')))
-        self.fmax = int(read(os.path.join(path, 'cpuinfo_max_freq')))
-        try:    # the scheduler's relative capacity at fmax (1024 = biggest core)
-            self.capacity = int(read(os.path.join(path, '..', '..', 'cpu%d' % self.cpus[0], 'cpu_capacity')))
-        except (OSError, ValueError):
-            self.capacity = 1024
-        self.written = None     # last value this daemon wrote
-        self.refused = None     # last write failure logged, until a write succeeds
+        self.requests = {}          # owner -> active khz cap (!= UNBOUNDED)
+        self.pending_owners = set() # owners whose release failed and awaits retry
+        self.written = None         # last value written (or in-flight) to kernel
+        self.refused = None         # last write failure logged, until a write succeeds
+        self.pending_release = False
 
-    def write(self, khz):
+    def _write_raw(self, khz):
         if khz == self.written:
-            return
+            return True
         # A cap is noted before the write and its removal after it, so that a
         # signal between the two still finds a request to drop.
         previous = self.written
@@ -312,20 +626,131 @@ class Policy:
             if msg != self.refused:
                 self.refused = msg
                 log(msg)
+            return False
+        self.written = khz
+        self.refused = None
+        return True
+
+    def owner_written(self, owner):
+        """Authoritative view of an owner's active cap or refused pending release."""
+        if owner in self.requests:
+            return self.requests[owner]
+        if owner in self.pending_owners and self.pending_release:
+            return self.written
+        return None
+
+    def owner_matches(self, owner, khz):
+        """True only when owner's requested state is already confirmed authoritative."""
+        if khz == UNBOUNDED:
+            return (
+                owner not in self.requests
+                and owner not in self.pending_owners
+                and self.written in (None, UNBOUNDED)
+            )
+        return (
+            self.requests.get(owner) == khz
+            and owner not in self.pending_owners
+            and self.written is not None
+            and self.written <= khz
+        )
+
+    def set_request(self, owner, khz):
+        prev_had = owner in self.requests
+        prev_val = self.requests.get(owner)
+        prev_pending = owner in self.pending_owners
+        if khz == UNBOUNDED:
+            self.requests.pop(owner, None)
         else:
-            self.written = khz
-            self.refused = None
+            self.requests[owner] = khz
+            self.pending_owners.discard(owner)
+        ok = self._sync(releasing_owner=owner if khz == UNBOUNDED else None)
+        if not ok and khz != UNBOUNDED:
+            if prev_had:
+                self.requests[owner] = prev_val
+            else:
+                self.requests.pop(owner, None)
+            if prev_pending:
+                self.pending_owners.add(owner)
+        return ok
+
+    def drop_request(self, owner):
+        had = owner in self.requests or owner in self.pending_owners
+        self.requests.pop(owner, None)
+        if not had and not self.pending_release and self.written in (None, UNBOUNDED):
+            return True
+        return self._sync(releasing_owner=owner)
+
+    def _sync(self, releasing_owner=None):
+        if self.requests:
+            target = min(self.requests.values())
+            ok = self._write_raw(target)
+            if ok:
+                self.pending_release = False
+                self.pending_owners.clear()
+            return ok
+        if self.written is None and not self.pending_release:
+            self.pending_owners.clear()
+            return True
+        ok = self._write_raw(UNBOUNDED)
+        if ok:
+            self.written = None
+            self.pending_release = False
+            self.pending_owners.clear()
+            return True
+        self.pending_release = True
+        if releasing_owner is not None:
+            self.pending_owners.add(releasing_owner)
+        return False
+
+
+def bind_shared_writers(cl, headroom):
+    """Bind CPU budget clusters and GPU headroom policies to one writer per policy path."""
+    writers = {}
+    for c in cl:
+        key = os.path.realpath(c.path)
+        w = writers.setdefault(key, c._writer)
+        c._writer = w
+        c._owner = 'budget'
+    policies = getattr(headroom, 'policies', None) if headroom is not None else None
+    if isinstance(policies, (list, tuple)):
+        for p in policies:
+            if isinstance(p, Policy):
+                key = os.path.realpath(p.path)
+                w = writers.setdefault(key, p._writer)
+                p._writer = w
+                p._owner = 'headroom'
+
+
+class Policy:
+    """One cpufreq policy directory and its scaling_max_freq writer."""
+
+    def __init__(self, path, writer=None, owner='default'):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.cpus = [int(c) for c in read(os.path.join(path, 'related_cpus')).split()]
+        self.fmin = int(read(os.path.join(path, 'cpuinfo_min_freq')))
+        self.fmax = int(read(os.path.join(path, 'cpuinfo_max_freq')))
+        try:    # the scheduler's relative capacity at fmax (1024 = biggest core)
+            self.capacity = int(read(os.path.join(path, '..', '..', 'cpu%d' % self.cpus[0], 'cpu_capacity')))
+        except (OSError, ValueError):
+            self.capacity = 1024
+        self._writer = writer if writer is not None else SharedPolicyWriter(path)
+        self._owner = owner
+
+    @property
+    def written(self):
+        return self._writer.owner_written(self._owner)
+
+    def write(self, khz):
+        if self._writer.owner_matches(self._owner, khz):
+            return True
+        return self._writer.set_request(self._owner, khz)
 
     def end(self):
-        """Drop our request.  When the kernel refuses (EBUSY while the cluster
-        is offline) the request stays noted, for the next call to drop."""
-        # scaling_max_freq reads back the resolved limit (thermal requests
-        # included), so the value found at entry is not a safe thing to
-        # restore; the unbounded request is.
-        if self.written is not None:
-            self.write(UNBOUNDED)
-        if self.written == UNBOUNDED:
-            self.written = None
+        """Drop our request.  Always delegates to the shared writer so even a
+        signal during the first write drops any registered/in-flight cap; when
+        the kernel refuses (EBUSY while offline) the release stays pending."""
+        self._writer.drop_request(self._owner)
 
 
 class Cluster(Policy):
@@ -535,7 +960,26 @@ class SteppedPolicy(Policy):
         else:
             table = {math.ceil(lowest)}     # no table: straight to the floor
         self.ladder = [UNBOUNDED] + sorted((f for f in table if lowest <= f < self.fmax), reverse=True)
-        self.level = 0
+        self._level = 0
+
+    @property
+    def level(self):
+        """Synchronized ladder level derived from authoritative writer ownership."""
+        cur = self.written
+        if cur is None:
+            self._level = 0
+            return 0
+        if self._level < len(self.ladder) and self.ladder[self._level] == cur:
+            return self._level
+        try:
+            self._level = self.ladder.index(cur)
+        except ValueError:
+            self._level = 0
+        return self._level
+
+    @level.setter
+    def level(self, value):
+        self._level = value
 
     def table(self, name):
         try:
@@ -549,28 +993,29 @@ class SteppedPolicy(Policy):
         A thermal limit may already hold the cluster lower, where a request
         above it does nothing.  At or below the floor nothing is written.
         """
+        cur_level = self.level
         try:
             limit = int(read(os.path.join(self.path, 'scaling_max_freq')))
         except (OSError, ValueError):
             limit = UNBOUNDED
-        for level in range(self.level + 1, len(self.ladder)):
+        for level in range(cur_level + 1, len(self.ladder)):
             if self.ladder[level] < limit:
                 self.move(level)
                 return
 
     def give_back(self):
-        if self.level:
-            self.move(self.level - 1)
+        cur_level = self.level
+        if cur_level:
+            self.move(cur_level - 1)
 
     def move(self, level):
-        self.write(self.ladder[level])
-        if self.written == self.ladder[level]:
-            self.level = level
+        if self.write(self.ladder[level]):
+            self._level = level
 
     def end(self):
         super().end()
         if self.written is None:
-            self.level = 0
+            self._level = 0
 
 
 def top_power(policy, sysfs=SYSFS_CPU, dt_root=DT_ROOT):
@@ -682,6 +1127,8 @@ class GpuHeadroom:
     indices into that table on every chip, and the driver may cap the states.
     """
 
+    _next_sample = None
+
     def __init__(self, policies, gpu, find_temp=find_die_temp, hot=DEFAULT_HEADROOM_TEMP,
                  cool=DEFAULT_HEADROOM_TEMP - HEADROOM_TEMP_HYSTERESIS, hold=DEFAULT_HEADROOM_HOLD):
         self.policies = policies
@@ -691,6 +1138,7 @@ class GpuHeadroom:
         self.peak = 0
         self.temp_path = None
         self.said = False
+        self._next_sample = None
         self.begin()
 
     def begin(self):
@@ -700,11 +1148,16 @@ class GpuHeadroom:
         self.idle_period = HEADROOM_IDLE_PERIOD
         self.low = self.missing = 0
         self.clear_since = None     # start of the current stretch without pressure
+        self._next_sample = None
 
     def release(self):
-        """Drop the caps.  One the kernel refuses to drop stays, for the next call."""
+        """Drop the caps, isolating each policy so an exception on one policy
+        never prevents remaining policies from being released."""
         for p in self.policies:
-            p.end()
+            try:
+                p.end()
+            except Exception as e:
+                log('GPU headroom %s cleanup failed: %s' % (getattr(p, 'name', 'policy'), e))
         if self.said and not self.capping:
             self.said = False
             log('GPU headroom: CPU caps released')
@@ -717,6 +1170,7 @@ class GpuHeadroom:
         """Leave the profile: the next one starts without caps and learns its own highest state."""
         self.end()
         self.peak = 0
+        self._next_sample = None
 
     @property
     def period(self):
@@ -844,16 +1298,395 @@ def gpu_headroom(conf, sysfs=SYSFS_CPU, dt_root=DT_ROOT, drm=DRM, supplies=POWER
     return GpuHeadroom(policies, gpu, lambda: find_die_temp(thermal, hwmon), hot, cool, hold)
 
 
+def _parse_active_profile_output(text):
+    """Parse complete busctl get-property output ('s "<profile>"\\n') into a valid profile or None."""
+    if not isinstance(text, str) or '\n' not in text:
+        return None
+    first_line = text.splitlines()[0].strip()
+    if not first_line.startswith('s '):
+        return None
+    val = first_line[2:].strip()
+    if len(val) < 2 or not (val.startswith('"') and val.endswith('"')):
+        return None
+    prof = val[1:-1]
+    return prof if prof in VALID_PROFILES else None
+
+
 def active_profile():
     for name, path in PPD:
         try:
             out = subprocess.run(['busctl', '--system', 'get-property', name, path, name, 'ActiveProfile'],
-                                 capture_output=True, text=True, timeout=5)
+                                 capture_output=True, text=True, timeout=PROFILE_QUERY_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
             continue
-        if out.returncode == 0 and out.stdout.startswith('s '):
-            return out.stdout[2:].strip().strip('"')
+        if out.returncode == 0:
+            prof = _parse_active_profile_output(out.stdout)
+            if prof is not None:
+                return prof
     return None
+
+
+_DEFAULT_ACTIVE_PROFILE = active_profile
+_ORPHAN_PROCS = []
+
+
+class ChildReaper:
+    """Non-blocking subprocess reaper using poll() iterations (zero wait() calls)."""
+
+    def __init__(self, poll_interval=REAP_POLL_INTERVAL, kill_grace=0.5):
+        self.poll_interval = poll_interval
+        self.kill_grace = kill_grace
+        self._entries = []  # list of [proc, kill_sent, escalate_at]
+        self._next_poll = None
+
+    def retire(self, proc, kill=False, terminate=False, now=None):
+        """Close stdout, optionally signal proc, and track for non-blocking poll() reaping."""
+        if proc is None:
+            return
+        if kill:
+            kill_fn = getattr(proc, 'kill', None)
+            if callable(kill_fn):
+                try:
+                    kill_fn()
+                except OSError:
+                    pass
+        elif terminate:
+            term_fn = getattr(proc, 'terminate', None)
+            if callable(term_fn):
+                try:
+                    term_fn()
+                except OSError:
+                    pass
+        stdout = getattr(proc, 'stdout', None)
+        if stdout is not None:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+        poll_fn = getattr(proc, 'poll', None)
+        if not callable(poll_fn):
+            return
+        try:
+            if poll_fn() is not None:
+                return
+        except OSError:
+            return
+        ts = time.monotonic() if now is None else now
+        escalate_at = ts + self.kill_grace
+        self._entries.append([proc, bool(kill), escalate_at])
+        next_at = ts + self.poll_interval
+        if self._next_poll is None or next_at < self._next_poll:
+            self._next_poll = next_at
+
+    def adopt_orphans(self, now=None):
+        while _ORPHAN_PROCS:
+            proc = _ORPHAN_PROCS.pop(0)
+            self.retire(proc, kill=True, now=now)
+
+    def reap(self, now):
+        """Poll all retired children non-blockingly and escalate to SIGKILL if needed."""
+        self.adopt_orphans(now)
+        if not self._entries:
+            self._next_poll = None
+            return
+        still = []
+        for entry in self._entries:
+            proc, kill_sent, escalate_at = entry
+            poll_fn = getattr(proc, 'poll', None)
+            if not callable(poll_fn):
+                continue
+            try:
+                if poll_fn() is not None:
+                    continue
+            except OSError:
+                continue
+            if not kill_sent and now >= escalate_at:
+                kill_fn = getattr(proc, 'kill', None)
+                if callable(kill_fn):
+                    try:
+                        kill_fn()
+                    except OSError:
+                        pass
+                entry[1] = True
+            still.append(entry)
+        self._entries = still
+        self._next_poll = (now + self.poll_interval) if still else None
+
+    def next_deadline(self):
+        return self._next_poll
+
+    def close(self):
+        self.adopt_orphans()
+        for proc, _, _ in self._entries:
+            kill_fn = getattr(proc, 'kill', None)
+            if callable(kill_fn):
+                try:
+                    kill_fn()
+                except OSError:
+                    pass
+            poll_fn = getattr(proc, 'poll', None)
+            if callable(poll_fn):
+                try:
+                    poll_fn()
+                except OSError:
+                    pass
+        self._entries.clear()
+        self._next_poll = None
+
+
+class AsyncProfileDiscovery:
+    """Non-blocking busctl ActiveProfile state machine.
+
+    Probes PPD providers sequentially via subprocess.Popen with strictly
+    non-blocking stdout watched in select() and monotonic per-provider and
+    process-exit deadlines, so a stalled or exiting D-Bus query never blocks
+    CPU budget, headroom, or cap-release deadlines (zero wait() calls).
+    """
+
+    def __init__(self, providers=PPD, timeout=PROFILE_QUERY_TIMEOUT,
+                 reaper=None, poll_interval=REAP_POLL_INTERVAL):
+        self.providers = tuple(providers)
+        self.timeout = timeout
+        self.poll_interval = poll_interval
+        self._reaper = reaper if reaper is not None else ChildReaper(poll_interval=poll_interval)
+        self.proc = None
+        self.buf = bytearray()
+        self.eof = False
+        self.idx = 0
+        self.deadline = None
+        self._exit_poll_at = None
+        self.requeue = False
+        self._pending_failure = False
+
+    @property
+    def active(self):
+        return self.proc is not None or self._pending_failure
+
+    @property
+    def has_pending_failure(self):
+        return self._pending_failure and self.proc is None
+
+    def fds(self):
+        if self.proc is not None and self.proc.stdout is not None and not self.eof:
+            return [self.proc.stdout]
+        return []
+
+    def next_deadline(self):
+        """Earliest process-timeout, exit-poll, or reap deadline, or None."""
+        cands = [d for d in (self.deadline, self._exit_poll_at, self._reaper.next_deadline())
+                 if d is not None]
+        return min(cands) if cands else None
+
+    def reap(self, now):
+        self._reaper.reap(now)
+
+    def request(self, now):
+        if self.proc is not None or self._pending_failure:
+            self.requeue = True
+            return True
+        self.idx = 0
+        self.requeue = False
+        self._pending_failure = False
+        if not self._start_next(now):
+            # All providers failed immediately (e.g. Popen or set_blocking OSError):
+            # emit an explicit failed completion on the next poll().
+            self._pending_failure = True
+            self.deadline = now
+            return False
+        return True
+
+    def _retire_current(self, kill=False, now=None):
+        proc, self.proc = self.proc, None
+        self.buf.clear()
+        self.eof = False
+        self.deadline = None
+        self._exit_poll_at = None
+        if proc is not None:
+            self._reaper.retire(proc, kill=kill, now=now)
+
+    def _start_next(self, now):
+        while self.idx < len(self.providers):
+            name, path = self.providers[self.idx]
+            self.idx += 1
+            try:
+                proc = subprocess.Popen(
+                    ['busctl', '--system', 'get-property', name, path, name, 'ActiveProfile'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                )
+            except OSError:
+                continue
+            if proc.stdout is None:
+                self._reaper.retire(proc, kill=True, now=now)
+                continue
+            try:
+                os.set_blocking(proc.stdout.fileno(), False)
+            except OSError:
+                # Treat failure to configure non-blocking mode as provider failure.
+                self._reaper.retire(proc, kill=True, now=now)
+                continue
+            self.proc = proc
+            self.buf.clear()
+            self.eof = False
+            self.deadline = now + self.timeout
+            self._exit_poll_at = None
+            return True
+        return False
+
+    def _drain_stdout(self):
+        """Drain available non-blocking stdout bytes.
+
+        Returns an explicit tri-state status:
+          - 'eof'   when genuine EOF (b'') was reached
+          - 'again' when pipe would block (BlockingIOError) before EOF
+          - 'error' on any read / fd OSError or ValueError
+        """
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return 'error'
+        if self.eof:
+            return 'eof'
+        try:
+            fd = proc.stdout.fileno()
+        except (OSError, ValueError):
+            return 'error'
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                return 'again'
+            except OSError:
+                return 'error'
+            if not chunk:
+                self.eof = True
+                return 'eof'
+            self.buf.extend(chunk)
+
+    def _fail_current(self, now, kill=False):
+        self._retire_current(kill=kill, now=now)
+        if self._start_next(now):
+            return False, None
+        if self.requeue:
+            self.requeue = False
+            self.idx = 0
+            if self._start_next(now):
+                return False, None
+        return True, None
+
+    def poll(self, now, ready_fds):
+        """Advance state machine; return (completed, profile_or_None)."""
+        self._reaper.reap(now)
+        if self._pending_failure and self.proc is None:
+            self._pending_failure = False
+            self.deadline = None
+            if self.requeue:
+                self.requeue = False
+                self.idx = 0
+                if self._start_next(now):
+                    return False, None
+                self._pending_failure = True
+                self.deadline = now
+            return True, None
+        if self.proc is None:
+            return False, None
+
+        stdout = self.proc.stdout
+        drain_status = 'eof' if self.eof else 'again'
+        if stdout is not None and stdout in ready_fds and not self.eof:
+            drain_status = self._drain_stdout()
+            if drain_status == 'error':
+                return self._fail_current(now, kill=True)
+
+        rc = self.proc.poll()
+        if rc is not None and not self.eof:
+            # Process exited (possibly between select/read and poll): drain
+            # non-blocking stdout toward genuine EOF before interpreting output.
+            drain_status = self._drain_stdout()
+            if drain_status == 'error':
+                return self._fail_current(now, kill=False)
+
+        if rc is None or not self.eof:
+            # Keep waiting non-blockingly until both exit status AND genuine EOF
+            # are observed (or timeout expires); never parse truncated EAGAIN output.
+            if self.deadline is not None and now >= self.deadline:
+                return self._fail_current(now, kill=(rc is None))
+            if self.eof or rc is not None:
+                self._exit_poll_at = (
+                    min(self.deadline, now + self.poll_interval)
+                    if self.deadline is not None
+                    else now + self.poll_interval
+                )
+            else:
+                self._exit_poll_at = None
+            return False, None
+
+        text = self.buf.decode('utf-8', errors='replace')
+        self._retire_current(kill=False, now=now)
+        prof = _parse_active_profile_output(text) if rc == 0 else None
+        if prof is not None:
+            if self.requeue:
+                self.requeue = False
+                self.idx = 0
+                if not self._start_next(now):
+                    self._pending_failure = True
+                    self.deadline = now
+            return True, prof
+        if self._start_next(now):
+            return False, None
+        if self.requeue:
+            self.requeue = False
+            self.idx = 0
+            if self._start_next(now):
+                return False, None
+        return True, None
+
+    def close(self):
+        self._pending_failure = False
+        self.requeue = False
+        self._retire_current(kill=True)
+        self._reaper.close()
+
+
+def _read_monitor_nonblocking(proc, buf):
+    """Read at most one line non-blockingly from monitor stdout with explicit buffering.
+
+    Returns ('line', bytes), ('incomplete', None), or ('eof', None).
+    """
+    nl = buf.find(b'\n')
+    if nl != -1:
+        line = bytes(buf[:nl + 1])
+        del buf[:nl + 1]
+        return 'line', line
+    stdout = getattr(proc, 'stdout', None)
+    if stdout is None:
+        buf.clear()
+        return 'eof', None
+    try:
+        fd = stdout.fileno()
+    except (OSError, ValueError):
+        buf.clear()
+        return 'eof', None
+    read_count = 0
+    while read_count < MAX_MONITOR_READ_PER_TICK:
+        try:
+            chunk = os.read(fd, 1)
+        except BlockingIOError:
+            return 'incomplete', None
+        except OSError:
+            buf.clear()
+            return 'eof', None
+        if not chunk:
+            buf.clear()
+            return 'eof', None
+        read_count += len(chunk)
+        buf.extend(chunk)
+        nl = buf.find(b'\n')
+        if nl != -1:
+            line = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
+            return 'line', line
+        if len(buf) > MAX_MONITOR_LINE:
+            buf.clear()
+    return 'incomplete', None
 
 
 def monitor():
@@ -866,9 +1699,30 @@ def monitor():
         args.append("--match=type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
                     "member='NameOwnerChanged',arg0='%s'" % name)
     try:
-        return subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
     except OSError:
         return None
+    if proc.stdout is None:
+        _ORPHAN_PROCS.append(proc)
+        return None
+    try:
+        os.set_blocking(proc.stdout.fileno(), False)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                _ORPHAN_PROCS.append(proc)
+        except OSError:
+            pass
+        return None
+    return proc
 
 
 def write_status(state):
@@ -906,6 +1760,7 @@ def idle_status(profile, budget, kernel_state, held, headroom=None):
 def main():
     kernel = KernelHandlers()
     present = sorted({name for _, name, _ in kernel.devices()})
+    initial_kernel_enum_failed = kernel.needs_retry
     try:
         cl = clusters()
     except (OSError, ValueError) as e:
@@ -915,10 +1770,12 @@ def main():
     headroom = gpu_headroom(conf)
     if not cl and not present:
         log('no device tree energy model for every CPU cluster: power-saver has no CPU budget here')
-    if not cl and not present and headroom is None:
+    if not cl and not present and headroom is None and not initial_kernel_enum_failed:
         write_status({'profile': None, 'capping': False, 'reason': 'no energy model'})
         signal.pause()
         return
+    if initial_kernel_enum_failed:
+        log('kernel platform-profile enumeration failed at startup; retrying in event loop')
     if present:
         log('kernel %s profile handler present: it gets each profile; the CPU is capped here '
             'only while it does not hold power-saver' % ', '.join(present))
@@ -934,115 +1791,475 @@ def main():
             log('no device tree energy model for every CPU cluster: power-saver has only the kernel\'s budget')
         cl = []
 
+    bind_shared_writers(cl, headroom)
+
     capping = False
     watching = None     # the profile GPU headroom runs in
     if headroom:
         atexit.register(headroom.end)   # also when the daemon fails
 
-    def stop(*_):
-        # A handler this daemon set goes back to balanced: under tuned-ppd
-        # nothing else writes the class, so a low-power ceiling would
-        # otherwise stay under every later profile.  One that the profile
-        # daemon set (power-profiles-daemon) is its choice and stays.
-        for c in cl:
-            c.end()
-        if headroom:
-            headroom.end()
-        kernel.release()
-        write_status({'profile': None, 'capping': False})
-        sys.exit(0)
+    reaper = ChildReaper()
+    fetcher = AsyncProfileDiscovery(reaper=reaper)
+    use_async_profile = (active_profile is _DEFAULT_ACTIVE_PROFILE)
+    mon = None
+    mon_buf = bytearray()
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    mon = monitor()
+    # Non-blocking self-pipe for safe, deferred shutdown: signal handlers only
+    # set stop_requested and wake select() so in-progress platform_profile or
+    # cpufreq bookkeeping completes before kernel.release() / policy.end() run.
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    stop_requested = False
+
+    def request_stop(*_):
+        nonlocal stop_requested
+        stop_requested = True
+        try:
+            os.write(wake_w, b'\x01')
+        except (BlockingIOError, OSError):
+            pass
+
+    def attach_monitor(proc, ts):
+        mon_buf.clear()
+        if proc is None:
+            return None
+        stdout = getattr(proc, 'stdout', None)
+        if stdout is None:
+            reaper.retire(proc, kill=True, now=ts)
+            return None
+        try:
+            os.set_blocking(stdout.fileno(), False)
+        except (OSError, ValueError):
+            reaper.retire(proc, kill=True, now=ts)
+            return None
+        return proc
+
+    def _pending_cap_policies():
+        """Return sorted policy names with any unresolved cpufreq cap ownership."""
+        unresolved = set()
+        writers = []
+        for c in cl:
+            w = getattr(c, '_writer', None)
+            if w is not None:
+                writers.append(w)
+            elif getattr(c, 'written', None) is not None:
+                unresolved.add(getattr(c, 'name', 'cluster'))
+        if headroom is not None:
+            policies = getattr(headroom, 'policies', None)
+            if isinstance(policies, (list, tuple)):
+                for p in policies:
+                    w = getattr(p, '_writer', None)
+                    if w is not None:
+                        writers.append(w)
+                    elif getattr(p, 'written', None) is not None:
+                        unresolved.add(getattr(p, 'name', 'headroom'))
+            elif getattr(headroom, 'capping', False):
+                unresolved.add('gpu_headroom')
+        for w in writers:
+            if (getattr(w, 'requests', None) or getattr(w, 'pending_owners', None)
+                    or getattr(w, 'pending_release', False)
+                    or getattr(w, 'written', None) not in (None, UNBOUNDED)):
+                unresolved.add(os.path.basename(getattr(w, 'path', 'policy')))
+        return sorted(unresolved)
+
+    def shutdown():
+        # Independently clean up every subprocess, CPU controller, headroom
+        # controller, kernel platform-profile handler, and status file on every
+        # catchable exit so one failure never suppresses the remaining releases.
+        for fn in (
+            fetcher.close,
+            lambda: (reaper.retire(mon, kill=True) if mon is not None else None),
+            reaper.close,
+        ):
+            try:
+                fn()
+            except Exception as e:
+                log('shutdown helper cleanup failed: %s' % e)
+        # Retry transiently refused cpufreq cap releases within an independent
+        # bounded cleanup deadline, isolating per-policy failures.
+        cpu_deadline = time.monotonic() + CPU_RELEASE_TIMEOUT
+        cpu_attempts = 0
+        while True:
+            cpu_attempts += 1
+            for c in cl:
+                try:
+                    c.end()
+                except Exception as e:
+                    log('shutdown %s cleanup failed: %s' % (getattr(c, 'name', 'cluster'), e))
+            if headroom:
+                policies = getattr(headroom, 'policies', None)
+                if isinstance(policies, (list, tuple)):
+                    for p in policies:
+                        try:
+                            p.end()
+                        except Exception as e:
+                            log('shutdown GPU headroom %s cleanup failed: %s' % (getattr(p, 'name', 'policy'), e))
+                    try:
+                        if getattr(headroom, 'said', False) and not getattr(headroom, 'capping', False):
+                            headroom.said = False
+                            log('GPU headroom: CPU caps released')
+                    except Exception:
+                        pass
+                    try:
+                        headroom.begin()
+                    except Exception as e:
+                        log('shutdown GPU headroom reset failed: %s' % e)
+                else:
+                    try:
+                        headroom.end()
+                    except Exception as e:
+                        log('shutdown GPU headroom cleanup failed: %s' % e)
+            unresolved_caps = _pending_cap_policies()
+            if not unresolved_caps or cpu_attempts >= 64:
+                break
+            rem = cpu_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(CPU_RELEASE_RETRY, rem))
+        if headroom:
+            try:
+                atexit.unregister(headroom.end)
+            except Exception:
+                pass
+        if unresolved_caps:
+            log('cpufreq caps unresolved at stop: %s' % ', '.join(unresolved_caps))
+        unresolved_kernel = {}
+        try:
+            unresolved_kernel = kernel.release(deadline=time.monotonic() + KERNEL_RELEASE_TIMEOUT)
+        except Exception as e:
+            log('shutdown kernel handler cleanup failed: %s' % e)
+        final_state = {'profile': None, 'capping': bool(unresolved_caps)}
+        if unresolved_caps:
+            final_state['unresolved_caps'] = unresolved_caps
+        if unresolved_kernel:
+            final_state['unresolved_kernel_profiles'] = unresolved_kernel
+        try:
+            write_status(final_state)
+        except Exception:
+            pass
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    now0 = time.monotonic()
+    mon = attach_monitor(monitor(), now0)
+    mon_backoff = MONITOR_RETRY_INITIAL
+    discovery_backoff = DISCOVERY_RETRY_INITIAL
+    kernel_backoff = KERNEL_RETRY_INITIAL
     times = CpuTimes()
     last_status = 0.0
     last_idle = None
-    recheck = 0.0
+    next_budget = None
+    next_headroom = None
+    next_retry = None
+    next_kernel_retry = None
+    next_mon_retry = None if mon else now0 + mon_backoff
+    next_discovery_retry = None
     est_acc, n_acc = 0.0, 0
-    profile = active_profile()
-    kernel_state, held = kernel.hand_over(profile)
-    while True:
+
+    def reconcile(now):
+        nonlocal capping, watching, times, next_budget, next_headroom
         watch = profile if headroom is not None and profile in HEADROOM_PROFILES else None
-        if watching and watch != watching:      # before the budget's first cap
-            headroom.reset()
+        if watch != watching:
+            if watching is not None:      # before the budget's first cap
+                headroom.reset()
+            next_headroom = None
+            if headroom is not None:
+                headroom._next_sample = None
         want = cap_wanted(profile, held, budget is not None)
         if want and not capping:
             for c in cl:
                 c.begin()
             times = CpuTimes()
             capping = True
+            next_budget = now + PERIOD
             log('power-saver: CPU budget %.0f mW active' % budget)
         elif capping and not want:
             for c in cl:
                 c.end()
             capping = False
+            next_budget = None
             if held:
                 log('power-saver: kernel %s holds it; CPU caps released' % held)
             else:
                 log('profile %s: CPU caps released' % profile)
         watching = watch
-        # Caps the kernel refused to drop, to be retried below.
-        stuck = not capping and any(c.written is not None for c in cl)
-        headroom_stuck = headroom is not None and not capping and not watching and headroom.capping
-        if capping:
-            last_idle = None
+        if watching is not None and next_headroom is None:
+            next_headroom = now + headroom.period
+            headroom._next_sample = next_headroom
+
+    def update_kernel_retry(ts, from_retry=False):
+        nonlocal next_kernel_retry, kernel_backoff
+        if (profile in PLATFORM_NAMES and kernel.needs_retry) or kernel._enum_failed:
+            if from_retry:
+                kernel_backoff = min(IDLE_RECHECK, kernel_backoff * 2.0)
+            else:
+                kernel_backoff = KERNEL_RETRY_INITIAL
+            next_kernel_retry = ts + kernel_backoff
         else:
-            state = idle_status(profile, budget, kernel_state, held,
-                                headroom.status() if watching or headroom_stuck else None)
-            state['capping'] = state['capping'] or stuck
-            if state != last_idle:
-                write_status(state)
-                last_idle = state
-        # Capping samples every PERIOD, GPU headroom at its own pace. Otherwise
-        # wait for D-Bus: the profile is re-read on a timer only when busctl
-        # could not be started.
-        if capping:
-            timeout = PERIOD
-        elif watching:
-            timeout = headroom.period
-        elif stuck or headroom_stuck:
-            timeout = RELEASE_RETRY
+            kernel_backoff = KERNEL_RETRY_INITIAL
+            next_kernel_retry = None
+
+    def apply_profile_result(new_profile, ts):
+        nonlocal profile, kernel_state, held, next_retry, next_profile_poll
+        profile = new_profile
+        kernel_state, held = kernel.hand_over(profile)
+        update_kernel_retry(ts, from_retry=False)
+        reconcile(ts)
+        still_stuck = not capping and any(c.written is not None for c in cl)
+        still_headroom_stuck = headroom is not None and not capping and not watching and headroom.capping
+        if not (still_stuck or still_headroom_stuck):
+            next_retry = None
+        if mon is not None and profile is not None:
+            next_profile_poll = None
+        elif next_profile_poll is None:
+            next_profile_poll = ts + IDLE_RECHECK
+
+    def handle_fetch_completion(fetched, ts):
+        nonlocal next_profile_poll, next_discovery_retry, discovery_backoff
+        if fetched is not None:
+            discovery_backoff = DISCOVERY_RETRY_INITIAL
+            next_discovery_retry = None
+            apply_profile_result(fetched, ts)
         else:
-            timeout = None if mon else IDLE_RECHECK
-        ready = []
-        if mon and mon.stdout:
-            ready, _, _ = select.select([mon.stdout], [], [], timeout)
+            # Always schedule a bounded discovery retry independently of the
+            # cached profile or live monitor state.
+            next_discovery_retry = ts + discovery_backoff
+            discovery_backoff = min(IDLE_RECHECK, discovery_backoff * 2.0)
+            if mon is not None:
+                apply_profile_result(None, ts)
+            else:
+                # Keep existing profile intact during transient D-Bus outage while monitorless;
+                # retry via next_discovery_retry / next_profile_poll or upon monitor reconnect.
+                next_profile_poll = ts + IDLE_RECHECK
+
+    def trigger_profile_refresh(ts, allow_sync=True):
+        if use_async_profile:
+            fetcher.request(ts)
+        elif allow_sync:
+            apply_profile_result(active_profile(), ts)
+
+    try:
+        if use_async_profile:
+            # Start initial discovery through the same asynchronous state machine
+            # (zero synchronous blocking subprocesses at startup).
+            profile = None
+            kernel_state, held = kernel.hand_over(profile)
+            fetcher.request(now0)
         else:
-            time.sleep(timeout)
-        if ready:
-            line = mon.stdout.readline()
-            if not line:    # busctl exited (bus restart): reap it and start another
-                mon.wait()
-                # Rate limit: while the bus is down a new busctl exits at once.
-                time.sleep(1)
-                mon = monitor()
             profile = active_profile()
             kernel_state, held = kernel.hand_over(profile)
-            continue
-        if not capping:
+        update_kernel_retry(now0, from_retry=False)
+        next_profile_poll = (now0 + IDLE_RECHECK) if (mon is None or profile is None) else None
+        if not stop_requested:
+            reconcile(now0)
+
+        while not stop_requested:
             now = time.monotonic()
-            if stuck:       # before headroom can cap the same cluster
-                for c in cl:
-                    c.end()
-            if headroom_stuck:
-                headroom.release()
-            if watching:
+            reaper.reap(now)
+            if fetcher.has_pending_failure:
+                done_fetch, fetched = fetcher.poll(now, ())
+                if done_fetch:
+                    handle_fetch_completion(fetched, now)
+            if stop_requested:
+                break
+
+            # Caps the kernel refused to drop, to be retried below.
+            stuck = not capping and any(c.written is not None for c in cl)
+            headroom_stuck = headroom is not None and not capping and not watching and headroom.capping
+            if capping:
+                last_idle = None
+            else:
+                state = idle_status(profile, budget, kernel_state, held,
+                                    headroom.status() if watching or headroom_stuck else None)
+                state['capping'] = state['capping'] or stuck
+                if state != last_idle:
+                    write_status(state)
+                    last_idle = state
+            if stop_requested:
+                break
+            # Maintain separate absolute monotonic deadlines for CPU budget sampling,
+            # GPU headroom sampling, refused-release retries, kernel-handler retries,
+            # monitor-less profile polling, discovery retries, and subprocess reaping.
+            now = time.monotonic()
+            if capping and next_budget is None:
+                next_budget = now + PERIOD
+            if watching is not None and next_headroom is None:
+                next_headroom = now + headroom.period
+                headroom._next_sample = next_headroom
+            if stuck or headroom_stuck:
+                if next_retry is None:
+                    next_retry = now + RELEASE_RETRY
+            else:
+                next_retry = None
+            # Maintain polling invariant independently of monitor-recreation deadlines:
+            # whenever monitor is absent OR profile is unknown, keep IDLE_RECHECK armed.
+            if mon is None or profile is None:
+                if next_profile_poll is None:
+                    next_profile_poll = now + IDLE_RECHECK
+            else:
+                next_profile_poll = None
+            if mon is None:
+                if next_mon_retry is None:
+                    next_mon_retry = now + mon_backoff
+            else:
+                next_mon_retry = None
+
+            deadlines = [d for d in (
+                next_budget,
+                next_headroom,
+                next_retry,
+                next_kernel_retry,
+                next_profile_poll,
+                next_mon_retry,
+                next_discovery_retry,
+                fetcher.next_deadline(),
+                reaper.next_deadline(),
+            ) if d is not None]
+            earliest = min(deadlines) if deadlines else None
+            timeout = None if earliest is None else max(0.0, earliest - now)
+            if mon is not None and b'\n' in mon_buf:
+                timeout = 0.0
+
+            watched = [wake_r]
+            if mon and mon.stdout:
+                watched.append(mon.stdout)
+            watched.extend(fetcher.fds())
+
+            try:
+                ready, _, _ = select.select(watched, [], [], timeout)
+            except InterruptedError:
+                continue
+            if wake_r in ready:
+                while True:
+                    try:
+                        if not os.read(wake_r, 64):
+                            break
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+            if stop_requested:
+                break
+            timed_out = not ready
+
+            if mon and (mon.stdout in ready or b'\n' in mon_buf):
+                ev, _line = _read_monitor_nonblocking(mon, mon_buf)
+                now_ev = time.monotonic()
+                if ev == 'eof':    # busctl exited (bus restart): reap non-blockingly and retry via backoff
+                    reaper.retire(mon, terminate=True, now=now_ev)
+                    mon = None
+                    next_profile_poll = now_ev + IDLE_RECHECK
+                    next_mon_retry = now_ev + mon_backoff
+                    mon_backoff = min(MONITOR_RETRY_MAX, mon_backoff * 2.0)
+                    if use_async_profile:
+                        fetcher.request(now_ev)
+                elif ev == 'line':
+                    mon_backoff = MONITOR_RETRY_INITIAL
+                    trigger_profile_refresh(now_ev, allow_sync=True)
+                # ev == 'incomplete': partial line buffered; continue without blocking.
+            if stop_requested:
+                break
+
+            now = time.monotonic()
+            reaper.reap(now)
+
+            if fetcher.active:
+                done_fetch, fetched = fetcher.poll(now, ready)
+                if done_fetch:
+                    handle_fetch_completion(fetched, now)
+            if stop_requested:
+                break
+
+            stuck = not capping and any(c.written is not None for c in cl)
+            headroom_stuck = headroom is not None and not capping and not watching and headroom.capping
+
+            def due(deadline):
+                return deadline is not None and (
+                    now >= deadline or (timed_out and earliest is not None and deadline <= earliest)
+                )
+
+            # Retry previously failed async discovery independently of cached profile.
+            if due(next_discovery_retry):
+                next_discovery_retry = None
+                if not fetcher.active:
+                    trigger_profile_refresh(now, allow_sync=True)
+            if stop_requested:
+                break
+
+            # Poll the active profile when monitor is unavailable or profile is unknown,
+            # including during CPU capping.
+            if (mon is None or profile is None) and due(next_profile_poll):
+                trigger_profile_refresh(now, allow_sync=True)
+                next_profile_poll = (now + IDLE_RECHECK) if (mon is None or profile is None) else None
+            if stop_requested:
+                break
+
+            # Attempt to recreate the monitor with bounded backoff, and immediately
+            # reconcile active_profile() on reconnect so transitions missed while
+            # monitorless are never stranded.
+            if mon is None and due(next_mon_retry):
+                mon = attach_monitor(monitor(), now)
+                if mon is not None:
+                    next_mon_retry = None
+                    trigger_profile_refresh(now, allow_sync=True)
+                else:
+                    mon_backoff = min(MONITOR_RETRY_MAX, mon_backoff * 2.0)
+                    next_mon_retry = now + mon_backoff
+            if stop_requested:
+                break
+
+            # Retry failed/mismatched kernel platform-profile handoffs or
+            # transient startup enumeration failures against the current profile.
+            if due(next_kernel_retry):
+                next_kernel_retry = None
+                if profile in PLATFORM_NAMES:
+                    kernel_state, held = kernel.hand_over(profile)
+                    update_kernel_retry(now, from_retry=True)
+                    reconcile(now)
+                elif kernel._enum_failed:
+                    kernel.devices()
+                    update_kernel_retry(now, from_retry=True)
+            if stop_requested:
+                break
+
+            # Retry refused cap releases before headroom caps the same cluster.
+            if (stuck or headroom_stuck) and due(next_retry):
+                if stuck:
+                    for c in cl:
+                        c.end()
+                if headroom_stuck:
+                    headroom.release()
+                stuck = not capping and any(c.written is not None for c in cl)
+                headroom_stuck = headroom is not None and not capping and not watching and headroom.capping
+                next_retry = (now + RELEASE_RETRY) if (stuck or headroom_stuck) else None
+            if stop_requested:
+                break
+
+            if capping and due(next_budget):
+                est, caps = step(cl, times, budget, ceiling)
+                est_acc += est
+                n_acc += 1
+                next_budget = now + PERIOD
+                if now - last_status >= 1.0:
+                    write_status({'profile': profile, 'capping': True, 'budget_mw': round(budget),
+                                  'estimated_mw': round(est_acc / max(n_acc, 1)),
+                                  'caps_khz': dict(caps)})
+                    last_status, est_acc, n_acc = now, 0.0, 0
+
+            if watching is not None and due(next_headroom) and not stop_requested:
                 headroom.step(now)
-            if not mon and (not watching or now >= recheck):
-                profile = active_profile()
-                kernel_state, held = kernel.hand_over(profile)
-                recheck = now + IDLE_RECHECK
-            continue
-        est, caps = step(cl, times, budget, ceiling)
-        est_acc += est
-        n_acc += 1
-        now = time.monotonic()
-        if now - last_status >= 1.0:
-            write_status({'profile': profile, 'capping': True, 'budget_mw': round(budget),
-                          'estimated_mw': round(est_acc / max(n_acc, 1)),
-                          'caps_khz': dict(caps)})
-            last_status, est_acc, n_acc = now, 0.0, 0
+                next_headroom = now + headroom.period
+                headroom._next_sample = next_headroom
+    finally:
+        try:
+            shutdown()
+        finally:
+            for fd in (wake_r, wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 if __name__ == '__main__':

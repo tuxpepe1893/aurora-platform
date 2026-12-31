@@ -226,7 +226,7 @@ and put back outside those profiles and when the service stops.
 | `eas` (`kernel.sched_energy_aware`, when the kernel reports EAS available via `sched_is_eas_possible()`; does not check for a registered energy model) | `1`: packs work onto efficiency/medium cores | `1` | as found | as found |
 | `gpu_idle` (`/sys/class/drm/card*/device/idle_off_delay_ms`, 2–1000 ms) | `2`: power-gates GPU shader cores 2 ms after each frame (matching macOS) | `2` | as found | as found |
 | `cpuidle_gov` (`/sys/devices/system/cpu/cpuidle/current_governor`, when `teo` is available) | `teo`: Timer Events Oriented idle residency | `teo` | as found | as found |
-| `dirty_writeback` (`vm.dirty_writeback_centisecs`, never shortened below boot baseline) | `3000` (30 s): coalesces NVMe/ANS2 flush wakeups | at least `1500` (15 s) | as found | as found |
+| `dirty_writeback` (`vm.dirty_writeback_centisecs`, never shortened below boot baseline; `0` stays disabled) | `1500` (15 s): coalesces NVMe/ANS2 flush wakeups without risking long dirty-page stalls | at least `1500` (15 s) | as found | as found |
 | `nmi_watchdog` (`kernel.nmi_watchdog`, skipped when absent) | `0` | `0` | as found | as found |
 | `platform` (every `/sys/class/platform-profile` handler except `apple-clpc`) | `low-power` | `balanced` | `balanced` | `performance` |
 | `wifi_ps` (802.11 power save on `brcmfmac`, `apple_centauri`, `apple_centauri_t6050` managed station interfaces; respects per-connection NetworkManager overrides while superseding global `conf.d` defaults) | `on` | `on` | `off` | `off` |
@@ -284,6 +284,14 @@ when it stops matching, the previous profile comes back, unless the user
 picked a profile in between. GNOME's own "Automatic Power Saver" (Power
 Saver at low battery, `power-saver-profile-on-low-battery`) is separate and
 stays on.
+
+One timing conflict can override a manual choice. If a duplicate Power
+Saver notification arrives with the charger event while a profile read is
+pending, the daemon gives that read priority when its reply and a different
+profile notification first arrive together. The profile service supplies
+no sampling time. A choice made just after the charger event can therefore
+be treated as an earlier one. Selecting the desired profile again after
+the switch keeps it active.
 
 ### Measured (MacBook Pro 16-inch M4 Pro, Fedora 45, kernel 7.3.0-aurora-fleet75, AC)
 

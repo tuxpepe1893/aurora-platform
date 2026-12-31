@@ -12,9 +12,10 @@ ExecStart=/usr/libexec/aurora/aurora-power-modes
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=aurora-power-modes
-# Keeps baselines.json across Restart=on-failure, so a restarted daemon restores
-# the values found at boot, not the ones its last profile wrote.
-RuntimeDirectoryPreserve=restart
+# Keep /run/aurora-power-modes across both restarts and clean stops so any
+# baselines that failed to restore on stop survive for recovery on next start
+# (cleanly restored entries are removed explicitly by the daemon).
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

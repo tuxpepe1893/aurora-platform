@@ -340,7 +340,8 @@ class Done(Exception):
 class MainLoopTests(unittest.TestCase):
     """main() against a fake class device, fake clusters and a fake busctl monitor."""
 
-    def run_main(self, profiles, with_handler=True, with_model=True, refuse=None, headroom=None, script=None):
+    def run_main(self, profiles, with_handler=True, with_model=True, refuse=None, headroom=None, script=None,
+                 expect_done=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name)
@@ -397,7 +398,10 @@ class MainLoopTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        with self.assertRaises(Done):
+        if expect_done:
+            with self.assertRaises(Done):
+                pb.main()
+        else:
             pb.main()
         if profile is not None:
             seen.append(profile.read_text().strip())
@@ -414,10 +418,10 @@ class MainLoopTests(unittest.TestCase):
                        'reason': 'kernel apple-clpc holds power-saver'}, status)
 
     def test_sigterm_in_power_saver_puts_the_handler_back_to_balanced(self):
-        seen, _, status = self.run_main(['balanced', 'power-saver'])
-        self.assertEqual(seen[-1], 'low-power')
-        with self.assertRaises(SystemExit):
-            self.signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+        # Deliver SIGTERM via deferred signal handler once power-saver has set low-power.
+        script = [None, lambda: self.signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)]
+        seen, _, status = self.run_main(['balanced', 'power-saver'], script=script, expect_done=False)
+        self.assertEqual(seen[-1], 'balanced')
         self.assertEqual(self.profile.read_text().strip(), 'balanced')
         self.assertEqual(status[-1], {'profile': None, 'capping': False})
 
@@ -476,9 +480,10 @@ class MainLoopTests(unittest.TestCase):
             script = [lambda: mac.gpu(96, 13)] + [lambda: mac.gpu(96, 11)] * 3
             _, _, status = self.run_main(['performance'], with_handler=False, with_model=False,
                                          headroom=mac.headroom(), script=script)
-            self.assertEqual(status[-1]['gpu_headroom']['caps_khz'], {'policy12': 4236000})
-            self.assertEqual(status[-1]['profile'], 'performance')
+            active = [s for s in status if s.get('profile') == 'performance']
+            self.assertEqual(active[-1]['gpu_headroom']['caps_khz'], {'policy12': 4236000})
             self.assertFalse(any('reason' in s for s in status))
+            self.assertEqual(status[-1], {'profile': None, 'capping': False})
 
     def test_switching_between_balanced_and_performance_starts_over(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -536,24 +541,34 @@ class MainLoopTests(unittest.TestCase):
         self.assertEqual(cpu.written[-1], ('policy2', b'%d' % pb.UNBOUNDED))
 
     def test_stop_and_failure_drop_the_headroom_caps(self):
-        def by_signal():
-            with self.assertRaises(SystemExit):
+        # Signal path: deferred SIGTERM exits cleanly at loop boundary and drops headroom caps.
+        with tempfile.TemporaryDirectory() as tmp:
+            mac = HeadroomMac(Path(tmp), M5_LAYOUT)
+            mac.die(86)
+            cap_before_stop = []
+            def trigger_sigterm():
+                cap_before_stop.append(mac.caps()['policy12'])
                 self.signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            script = [lambda: mac.gpu(96, 13)] + [lambda: mac.gpu(96, 12)] * 2 + [trigger_sigterm]
+            self.run_main(['balanced'], headroom=mac.headroom(), script=script, expect_done=False)
+            self.assertEqual(cap_before_stop, [4428000])
+            self.assertEqual(mac.caps()['policy12'], pb.UNBOUNDED)
+        self.doCleanups()
 
-        def by_failure():
-            for f in self.at_exit:
-                f()
-
-        for leave in (by_signal, by_failure):
-            with tempfile.TemporaryDirectory() as tmp:
-                mac = HeadroomMac(Path(tmp), M5_LAYOUT)
-                mac.die(86)
-                script = [lambda: mac.gpu(96, 13)] + [lambda: mac.gpu(96, 12)] * 2
-                self.run_main(['balanced'], headroom=mac.headroom(), script=script)
-                self.assertEqual(mac.caps()['policy12'], 4428000)
-                leave()
-                self.assertEqual(mac.caps()['policy12'], pb.UNBOUNDED)
-            self.doCleanups()
+        # Failure path: exceptional exit IMMEDIATELY releases headroom caps in finally:,
+        # and atexit callback also remains registered as belt-and-suspenders.
+        with tempfile.TemporaryDirectory() as tmp:
+            mac = HeadroomMac(Path(tmp), M5_LAYOUT)
+            mac.die(86)
+            cap_before_exc = []
+            script = [lambda: mac.gpu(96, 13)] + [lambda: mac.gpu(96, 12)] * 2 + [
+                lambda: cap_before_exc.append(mac.caps()['policy12'])
+            ]
+            self.run_main(['balanced'], headroom=mac.headroom(), script=script)
+            self.assertEqual(cap_before_exc, [4428000])
+            self.assertEqual(mac.caps()['policy12'], pb.UNBOUNDED)
+            self.assertTrue(self.at_exit)
+        self.doCleanups()
 
     def test_profile_wait_stays_blocking_without_headroom(self):
         timeouts = []
@@ -850,27 +865,31 @@ class HeadroomTests(unittest.TestCase):
             self.assertEqual((policy.written, log.call_count), (3828000, 2))
 
     def test_a_signal_during_a_write_leaves_no_cap(self):
-        # A handler that drops the caps and exits, as SIGTERM's does, at each system call of a write.
-        for call in ('open', 'write', 'close'):
-            for khz in (3828000, pb.UNBOUNDED):
-                for when in ('before', 'after'):
-                    mac = self.mac()
-                    policy = pb.Policy(str(mac.policy(12)))
-                    policy.write(4236000)
-                    real, pending = getattr(os, call), [True]
+        # A handler that drops the caps and exits, as SIGTERM's does, at each system call of a write
+        # — both on the VERY FIRST write (prior=None) and when updating an existing cap.
+        for seed_prior in (False, True):
+            for call in ('open', 'write', 'close'):
+                for khz in ((3828000, pb.UNBOUNDED) if seed_prior else (3828000,)):
+                    for when in ('before', 'after'):
+                        mac = self.mac()
+                        policy = pb.Policy(str(mac.policy(12)))
+                        if seed_prior:
+                            policy.write(4236000)
+                        real, pending = getattr(os, call), [True]
 
-                    def interrupted(*args):
-                        if not pending:
-                            return real(*args)
-                        pending.clear()
-                        if when == 'after':
-                            real(*args)
-                        policy.end()
-                        raise SystemExit
-                    with self.subTest(call=call, khz=khz, when=when), mock.patch.object(pb.os, call, interrupted):
-                        with self.assertRaises(SystemExit):
-                            policy.write(khz)
-                        self.assertCaps(mac)
+                        def interrupted(*args):
+                            if not pending:
+                                return real(*args)
+                            pending.clear()
+                            if when == 'after':
+                                real(*args)
+                            policy.end()
+                            raise SystemExit
+                        with self.subTest(seed_prior=seed_prior, call=call, khz=khz, when=when), \
+                             mock.patch.object(pb.os, call, interrupted):
+                            with self.assertRaises(SystemExit):
+                                policy.write(khz)
+                            self.assertCaps(mac)
 
     def test_boost_points_are_steps_too(self):
         mac = self.mac(M4_LAYOUT)
@@ -983,6 +1002,1756 @@ class HeadroomTests(unittest.TestCase):
         # Once caps are released, subsequent idle samples back off normally.
         mac.run(1, util=0)
         self.assertEqual(mac.control.period, 4.0)
+
+    def test_dbus_activity_does_not_starve_cpu_budget_sampling(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        now = [100.0]
+        step_count = [0]
+        profile_reads = [0]
+        r, w = os.pipe()
+        os.write(w, b'{}\n' * 60)
+        os.close(w)
+        mon = types.SimpleNamespace(stdout=os.fdopen(r, 'rb', buffering=0), wait=lambda: None)
+        self.addCleanup(mon.stdout.close)
+
+        def fake_active_profile():
+            profile_reads[0] += 1
+            if now[0] >= 102.0:
+                raise Done()
+            return 'power-saver'
+
+        def fake_select(fds, _w, _x, timeout):
+            # Continuous D-Bus events every 50 ms (< 100 ms PERIOD).
+            now[0] += 0.05
+            return fds, [], []
+
+        real_step = pb.step
+
+        def counting_step(*args):
+            step_count[0] += 1
+            return real_step(*args)
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        classes = base / 'class'
+        classes.mkdir()
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', fake_active_profile), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'step', counting_step), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        # Over 2.0 s at 100 ms PERIOD, ~20 steps must execute despite 50 ms D-Bus floods.
+        self.assertGreaterEqual(step_count[0], 18)
+
+    def test_monitorless_capping_still_polls_profile_and_releases_caps(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        now = [0.0]
+        profile_reads = [0]
+        logged = []
+
+        def fake_active_profile():
+            profile_reads[0] += 1
+            if now[0] >= 40.0:
+                raise Done()
+            return 'balanced' if now[0] >= 25.0 else 'power-saver'
+
+        def fake_select(fds, _w, _x, timeout):
+            now[0] += (timeout if timeout is not None else pb.IDLE_RECHECK)
+            return [], [], []
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        classes = base / 'class'
+        classes.mkdir()
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', fake_active_profile), \
+             mock.patch.object(pb, 'monitor', lambda: None), \
+             mock.patch.object(pb, 'log', logged.append), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        self.assertGreaterEqual(profile_reads[0], 2)
+        self.assertTrue(any('CPU caps released' in m for m in logged), logged)
+
+    def test_headroom_resets_deadline_on_profile_switch_and_skips_stale_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mac = HeadroomMac(Path(tmp), M5_LAYOUT)
+            headroom = mac.headroom()
+            now = [0.0]
+            # Drive headroom into 10 s idle backoff.
+            for _ in range(4):
+                now[0] += 1.0
+                headroom.step(now[0])
+            self.assertEqual(headroom.period, pb.HEADROOM_IDLE_MAX_PERIOD)
+            headroom._next_sample = now[0] + headroom.period
+            headroom.reset()
+            self.assertIsNone(headroom._next_sample)
+            self.assertEqual(headroom.period, pb.HEADROOM_IDLE_PERIOD)
+
+            # Simultaneous balanced -> power-saver when a sample is due must not run headroom.step().
+            base = Path(tmp) / 'sysroot'
+            base.mkdir()
+            fake = FakeSystem(base)
+            classes = base / 'class'
+            classes.mkdir()
+            r, w = os.pipe()
+            os.write(w, b'{}\n{}\n')
+            os.close(w)
+            mon = types.SimpleNamespace(stdout=os.fdopen(r, 'rb', buffering=0), wait=lambda: None)
+            self.addCleanup(mon.stdout.close)
+            profiles = ['balanced', 'power-saver']
+            step_profiles = []
+            orig_step = headroom.step
+
+            def track_step(t):
+                step_profiles.append(current_prof[0])
+                return orig_step(t)
+
+            current_prof = ['balanced']
+
+            def next_prof():
+                if not profiles:
+                    raise Done()
+                current_prof[0] = profiles.pop(0)
+                return current_prof[0]
+
+            def select_at_due(fds, _w, _x, timeout):
+                # Jump straight to the exact due time and deliver the profile switch to power-saver.
+                now[0] += (timeout or 0.0)
+                return fds, [], []
+
+            real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+            with mock.patch.object(headroom, 'step', side_effect=track_step), \
+                 mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+                 mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+                 mock.patch.object(pb, 'load_config', dict), \
+                 mock.patch.object(pb, 'gpu_headroom', lambda conf: headroom), \
+                 mock.patch.object(pb, 'active_profile', next_prof), \
+                 mock.patch.object(pb, 'monitor', lambda: mon), \
+                 mock.patch.object(pb, 'log', lambda *_: None), \
+                 mock.patch.object(pb, 'write_status', lambda *_: None), \
+                 mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+                 mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+                 mock.patch.object(pb.select, 'select', select_at_due):
+                with self.assertRaises(Done):
+                    pb.main()
+            self.assertEqual(step_profiles, [])
+
+    def test_shared_policy_writer_prevents_stale_budget_release_clobbering_headroom(self):
+        mac = self.mac()
+        p12 = str(mac.policy(12))
+        budget_p = pb.Policy(p12)
+        headroom_p = pb.SteppedPolicy(p12, 0.85)
+        fake_headroom = types.SimpleNamespace(policies=[headroom_p])
+        pb.bind_shared_writers([budget_p], fake_headroom)
+        with CpuWrites() as cpu:
+            # Budget caps policy12, then cluster goes offline and release fails.
+            budget_p.write(4500000)
+            cpu.offline.add('policy12')
+            budget_p.end()
+            self.assertEqual(budget_p.written, 4500000)
+            # Cluster comes back online and headroom takes over with its own cap.
+            cpu.offline.clear()
+            headroom_p.lower()
+            self.assertGreater(headroom_p.level, 0)
+            expected_level = headroom_p.level
+            active_cap = headroom_p.written
+            self.assertEqual(mac.caps()['policy12'], active_cap)
+            # Delayed budget release retry must NOT write UNBOUNDED over headroom's cap!
+            budget_p.end()
+            self.assertIsNone(budget_p.written)
+            self.assertEqual(headroom_p.written, active_cap)
+            self.assertEqual(headroom_p.level, expected_level)
+            self.assertEqual(mac.caps()['policy12'], active_cap)
+            # Headroom releasing finally drops to UNBOUNDED.
+            headroom_p.end()
+            self.assertEqual(mac.caps()['policy12'], pb.UNBOUNDED)
+
+    def test_shared_writer_budget_reapplies_same_cap_after_headroom_release(self):
+        mac = self.mac()
+        p12 = str(mac.policy(12))
+        budget_p = pb.Policy(p12)
+        headroom_p = pb.SteppedPolicy(p12, 0.85)
+        fake_headroom = types.SimpleNamespace(policies=[headroom_p])
+        pb.bind_shared_writers([budget_p], fake_headroom)
+        with CpuWrites() as cpu:
+            budget_p.write(4500000)
+            cpu.offline.add('policy12')
+            budget_p.end()
+            self.assertEqual(budget_p.written, 4500000)
+            cpu.offline.clear()
+            headroom_p.lower()
+            headroom_p.end()
+            self.assertEqual(mac.caps()['policy12'], pb.UNBOUNDED)
+            # Budget returns and requests the SAME 4500000 kHz: must actually write it!
+            budget_p.write(4500000)
+            self.assertEqual(budget_p.written, 4500000)
+            self.assertEqual(mac.caps()['policy12'], 4500000)
+
+    def test_monitor_reconnect_immediately_reconciles_missed_profile_transition(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        now = [0.0]
+        logged = []
+        r, w = os.pipe()
+        mon_reconnected = types.SimpleNamespace(stdout=os.fdopen(r, 'rb', buffering=0), wait=lambda: None)
+        self.addCleanup(mon_reconnected.stdout.close)
+        self.addCleanup(lambda: os.close(w))
+        mon_calls = [0]
+
+        def fake_monitor():
+            mon_calls[0] += 1
+            # Unavailable at startup (t=0); succeeds on reconnect at t>=1s.
+            return None if mon_calls[0] == 1 else mon_reconnected
+
+        def fake_active_profile():
+            # Profile changed from power-saver to balanced at t=0.5s while monitorless.
+            return 'balanced' if now[0] >= 0.5 else 'power-saver'
+
+        def fake_select(fds, _w, _x, timeout):
+            # While monitorless (only wake_r in fds), advance time until monitor reconnects.
+            if mon_reconnected.stdout not in fds:
+                now[0] += (timeout if timeout is not None else pb.IDLE_RECHECK)
+                return [], [], []
+            # Reconnected monitor sees no new events; verify caps were ALREADY released on reconnect!
+            raise Done()
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', fake_active_profile), \
+             mock.patch.object(pb, 'monitor', fake_monitor), \
+             mock.patch.object(pb, 'log', logged.append), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        self.assertTrue(any('CPU caps released' in m for m in logged), logged)
+
+    def test_monitor_eof_uses_backoff_without_blocking_cpu_budget_sampling(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        now = [0.0]
+        step_count = [0]
+        wait_timeouts = []
+
+        def make_eof_mon():
+            r, w = os.pipe()
+            os.close(w)
+            m = types.SimpleNamespace(stdout=os.fdopen(r, 'rb', buffering=0), wait=lambda: None)
+            self.addCleanup(m.stdout.close)
+            return m
+
+        def fake_select(fds, _w, _x, timeout):
+            # When monitor stdout is present (>1 fd alongside wake_r), report immediate EOF.
+            if len(fds) > 1:
+                return [fds[1]], [], []
+            # Monitorless backoff wait: record timeout and advance clock cleanly.
+            wait_timeouts.append(timeout)
+            now[0] += timeout
+            if now[0] >= 1.5:
+                raise Done()
+            return [], [], []
+
+        real_step = pb.step
+
+        def counting_step(*args):
+            step_count[0] += 1
+            return real_step(*args)
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', make_eof_mon), \
+             mock.patch.object(pb, 'step', counting_step), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        # No 1-second blocking sleep; 100 ms sampling runs ~14 times over 1.5 s!
+        self.assertTrue(all(dt <= pb.PERIOD + 1e-6 for dt in wait_timeouts), wait_timeouts)
+        self.assertGreaterEqual(step_count[0], 13)
+
+    def test_reverse_takeover_resets_stale_headroom_level(self):
+        mac = self.mac()
+        p12 = str(mac.policy(12))
+        budget_p = pb.Policy(p12)
+        headroom = mac.headroom()
+        headroom_p = headroom.policies[0]
+        pb.bind_shared_writers([budget_p], headroom)
+        with CpuWrites() as cpu:
+            # Drive headroom all the way down to floor.
+            while headroom_p.level < len(headroom_p.ladder) - 1:
+                headroom_p.lower()
+            floor_level = headroom_p.level
+            self.assertGreater(floor_level, 0)
+            # Refused headroom release keeps floor_level pending.
+            cpu.offline.add('policy12')
+            headroom_p.end()
+            self.assertEqual(headroom_p.level, floor_level)
+            # Cluster comes back online; budget takes over and then releases to UNBOUNDED.
+            cpu.offline.clear()
+            budget_p.write(4500000)
+            budget_p.end()
+            self.assertEqual(mac.caps()['policy12'], pb.UNBOUNDED)
+            # Headroom level & status must immediately reflect 0 / not capping, and lower() must work again!
+            self.assertEqual(headroom_p.level, 0)
+            self.assertFalse(headroom.capping)
+            self.assertNotEqual(headroom.status()['state'], 'capping')
+            headroom_p.lower()
+            self.assertEqual(headroom_p.level, 1)
+            self.assertEqual(mac.caps()['policy12'], headroom_p.ladder[1])
+
+    def test_live_monitor_with_unknown_initial_profile_arms_poll_deadline(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        r, w = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r, 'rb', buffering=0), wait=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w))
+        seen_timeouts = []
+        now = [0.0]
+        calls = [0]
+
+        def fake_active_profile():
+            calls[0] += 1
+            return None if calls[0] == 1 else 'balanced'
+
+        def fake_select(fds, _w, _x, timeout):
+            seen_timeouts.append(timeout)
+            if len(seen_timeouts) == 1:
+                now[0] += (timeout or 0.0)
+                return [], [], []
+            raise Done()
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', fake_active_profile), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        # First wait with profile=None MUST arm IDLE_RECHECK (never None!), second wait after 'balanced' becomes None.
+        self.assertEqual(seen_timeouts[0], pb.IDLE_RECHECK)
+        self.assertIsNone(seen_timeouts[1])
+
+    def test_async_profile_discovery_nonblocking_timeout_and_resolution(self):
+        # Verify AsyncProfileDiscovery never blocks on hung providers and resolves the second provider.
+        class FakeHungProc:
+            def __init__(self, output=None, rc=None):
+                r, w = os.pipe()
+                if output is not None:
+                    os.write(w, output)
+                    os.close(w)
+                else:
+                    self._w = w
+                self.stdout = os.fdopen(r, 'rb', buffering=0)
+                self._rc = rc
+                self.killed = False
+
+            def poll(self):
+                return self._rc
+
+            def kill(self):
+                self.killed = True
+                self._rc = -9
+                if hasattr(self, '_w'):
+                    try:
+                        os.close(self._w)
+                    except OSError:
+                        pass
+
+            def wait(self, timeout=None):
+                return self._rc if self._rc is not None else 0
+
+        procs = [FakeHungProc(output=None, rc=None), FakeHungProc(output=b's "balanced"\n', rc=0)]
+        self.addCleanup(lambda: [p.stdout.close() for p in procs if not p.stdout.closed])
+        created = []
+
+        def fake_popen(*_a, **_kw):
+            p = procs[len(created)]
+            created.append(p)
+            return p
+
+        with mock.patch.object(pb.subprocess, 'Popen', side_effect=fake_popen):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(100.0)
+            self.assertTrue(disc.active)
+            # At t=100.1..104.9 (100 ms budget ticks): still non-blocking pending!
+            self.assertEqual(disc.poll(100.1, []), (False, None))
+            self.assertEqual(disc.poll(104.9, []), (False, None))
+            # At t=105.0: hung provider 0 killed, provider 1 launched immediately!
+            self.assertEqual(disc.poll(105.0, []), (False, None))
+            self.assertTrue(procs[0].killed)
+            self.assertEqual(len(created), 2)
+            # Provider 1 responds cleanly.
+            self.assertEqual(disc.poll(105.1, [procs[1].stdout]), (True, 'balanced'))
+            self.assertFalse(disc.active)
+
+    def test_r4_19_exit_between_polls_drains_stdout_through_eof(self):
+        # Child exits with output buffered in pipe even when stdout was NOT in ready_fds.
+        class ExitBetweenPollsProc:
+            def __init__(self, first_chunk, second_chunk=b''):
+                r, w = os.pipe()
+                os.write(w, first_chunk)
+                self._w = w
+                self._second = second_chunk
+                self.stdout = os.fdopen(r, 'rb', buffering=0)
+                self._polls = 0
+
+            def poll(self):
+                self._polls += 1
+                if self._polls == 1:
+                    return None
+                if self._w is not None:
+                    if self._second:
+                        os.write(self._w, self._second)
+                    os.close(self._w)
+                    self._w = None
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise AssertionError('blocking wait() must never be called')
+
+        # Subcase 1: stdout not in ready_fds; exits on second poll() with full output in pipe.
+        p1 = ExitBetweenPollsProc(b's "power-saver"\n')
+        self.addCleanup(lambda: (not p1.stdout.closed) and p1.stdout.close())
+        with mock.patch.object(pb.subprocess, 'Popen', return_value=p1):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(100.0)
+            self.assertEqual(disc.poll(100.1, []), (False, None))
+            self.assertEqual(disc.poll(100.2, []), (True, 'power-saver'))
+            self.assertFalse(disc.active)
+
+        # Subcase 2: partial chunk read on tick 1, remainder written on exit before tick 2.
+        p2 = ExitBetweenPollsProc(b's "power-', b'saver"\n')
+        self.addCleanup(lambda: (not p2.stdout.closed) and p2.stdout.close())
+        with mock.patch.object(pb.subprocess, 'Popen', return_value=p2):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(100.0)
+            self.assertEqual(disc.poll(100.1, [p2.stdout]), (False, None))
+            self.assertEqual(disc.poll(100.2, []), (True, 'power-saver'))
+
+    def test_r4_19_all_popen_failures_emit_completion_and_schedule_retry(self):
+        # Direct unit test: all Popen() calls failing produces an explicit failed completion.
+        with mock.patch.object(pb.subprocess, 'Popen', side_effect=OSError(errno.ENOMEM, 'no mem')):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            self.assertFalse(disc.request(100.0))
+            self.assertTrue(disc.active)
+            self.assertTrue(disc.has_pending_failure)
+            self.assertEqual(disc.poll(100.0, []), (True, None))
+            self.assertFalse(disc.active)
+
+        # End-to-end main() test (async mode): live monitor + cached 'balanced' profile,
+        # monitor event fires while all Popen() fail -> bounded retry deadline MUST be armed
+        # independently of cached profile, and once Popen() recovers it discovers 'power-saver'.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0))
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        def make_ok_proc(profile_name):
+            r, w = os.pipe()
+            os.write(w, ('s "%s"\n' % profile_name).encode())
+            os.close(w)
+            p = types.SimpleNamespace(
+                stdout=os.fdopen(r, 'rb', buffering=0),
+                poll=lambda: 0,
+                kill=lambda: None,
+                wait=lambda *a, **k: (_ for _ in ()).throw(AssertionError('wait forbidden')),
+            )
+            self.addCleanup(lambda obj=p: (not obj.stdout.closed) and obj.stdout.close())
+            return p
+
+        popen_phase = ['init']
+        popen_calls = [0]
+
+        def fake_popen(*_a, **_kw):
+            popen_calls[0] += 1
+            if popen_phase[0] == 'init':
+                return make_ok_proc('balanced')
+            if popen_phase[0] == 'fail':
+                raise OSError(errno.EAGAIN, 'spawn failed')
+            return make_ok_proc('power-saver')
+
+        now = [100.0]
+        logged = []
+        seen_timeouts = []
+        step_idx = [0]
+
+        def fake_select(fds, _w, _x, timeout):
+            seen_timeouts.append(timeout)
+            step_idx[0] += 1
+            if step_idx[0] == 1:
+                # Deliver initial async discovery result ('balanced').
+                return [f for f in fds if f is not mon.stdout], [], []
+            if step_idx[0] == 2:
+                # Emit D-Bus change line while all Popen() calls fail!
+                popen_phase[0] = 'fail'
+                os.write(w_mon, b'{}\n')
+                return [mon.stdout], [], []
+            if step_idx[0] == 3:
+                # Bounded retry deadline must have been armed (NOT None!).
+                self.assertIsNotNone(timeout)
+                self.assertLessEqual(timeout, pb.DISCOVERY_RETRY_INITIAL + 1e-6)
+                popen_phase[0] = 'recover'
+                now[0] += timeout
+                return [], [], []
+            if step_idx[0] == 4:
+                # Deliver recovered async discovery ('power-saver').
+                return [f for f in fds if f is not mon.stdout], [], []
+            raise Done()
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', logged.append), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.subprocess, 'Popen', side_effect=fake_popen), \
+             mock.patch.object(pb.subprocess, 'run', side_effect=AssertionError('sync run forbidden')), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        self.assertTrue(any('CPU budget' in m and 'active' in m for m in logged), logged)
+
+    def test_r4_20_zero_blocking_wait_early_eof_reaping_and_set_blocking_failure(self):
+        # 1. Early EOF before exit status is ready + hung child reaping: NEVER calls wait().
+        class NoWaitProc:
+            def __init__(self, output=None, exit_on_poll=3):
+                r, w = os.pipe()
+                if output is not None:
+                    os.write(w, output)
+                    os.close(w)
+                    self._w = None
+                else:
+                    self._w = w
+                self.stdout = os.fdopen(r, 'rb', buffering=0)
+                self._polls = 0
+                self._exit_on_poll = exit_on_poll
+                self.killed = False
+                self._rc = None
+
+            def poll(self):
+                self._polls += 1
+                if self._rc is not None:
+                    return self._rc
+                if self.killed and self._polls >= self._exit_on_poll:
+                    self._rc = -9
+                elif not self.killed and self._w is None and self._polls >= self._exit_on_poll:
+                    self._rc = 0
+                return self._rc
+
+            def kill(self):
+                self.killed = True
+                if self._w is not None:
+                    try:
+                        os.close(self._w)
+                    except OSError:
+                        pass
+                    self._w = None
+
+            def wait(self, timeout=None):
+                raise AssertionError('blocking wait() is forbidden')
+
+        # Early EOF: output + EOF arrives immediately, exit status arrives on 3rd poll().
+        p_eof = NoWaitProc(output=b's "power-saver"\n', exit_on_poll=3)
+        self.addCleanup(lambda: (not p_eof.stdout.closed) and p_eof.stdout.close())
+        with mock.patch.object(pb.subprocess, 'Popen', return_value=p_eof):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(100.0)
+            self.assertEqual(disc.poll(100.01, [p_eof.stdout]), (False, None))
+            # After EOF, stdout must NOT stay in fds() (no select() EOF spin!),
+            # and next_deadline() must expose a short exit-poll deadline.
+            self.assertEqual(disc.fds(), [])
+            self.assertIsNotNone(disc.next_deadline())
+            self.assertLess(disc.next_deadline(), 100.2)
+            self.assertEqual(disc.poll(100.06, []), (False, None))
+            self.assertEqual(disc.poll(100.11, []), (True, 'power-saver'))
+
+        # Timeout kill + delayed kernel reap via subsequent poll() iterations (zero wait()).
+        p_hung = NoWaitProc(output=None, exit_on_poll=4)
+        p_ok = NoWaitProc(output=b's "balanced"\n', exit_on_poll=1)
+        self.addCleanup(lambda: (not p_hung.stdout.closed) and p_hung.stdout.close())
+        self.addCleanup(lambda: (not p_ok.stdout.closed) and p_ok.stdout.close())
+        seq = [p_hung, p_ok]
+        with mock.patch.object(pb.subprocess, 'Popen', side_effect=seq):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(100.0)
+            self.assertEqual(disc.poll(105.0, []), (False, None))
+            self.assertTrue(p_hung.killed)
+            # p_hung still awaiting async poll() reaping while p_ok resolves cleanly.
+            self.assertIsNotNone(disc._reaper.next_deadline())
+            self.assertEqual(disc.poll(105.05, [p_ok.stdout]), (True, 'balanced'))
+            # Reap ticks finish reaping p_hung without calling wait().
+            for t in (105.10, 105.15, 105.20):
+                disc.reap(t)
+            self.assertIsNone(disc._reaper.next_deadline())
+
+        # 2. Failed os.set_blocking() treated as provider failure (moves to provider 1).
+        p_bad_nb = NoWaitProc(output=None, exit_on_poll=1)
+        p_good = NoWaitProc(output=b's "performance"\n', exit_on_poll=1)
+        self.addCleanup(lambda: (not p_bad_nb.stdout.closed) and p_bad_nb.stdout.close())
+        self.addCleanup(lambda: (not p_good.stdout.closed) and p_good.stdout.close())
+        real_set_blocking = os.set_blocking
+        bad_fd = p_bad_nb.stdout.fileno()
+
+        def fail_first_nb(fd, blocking):
+            if fd == bad_fd:
+                raise OSError(errno.EPERM, 'cannot set nonblocking')
+            return real_set_blocking(fd, blocking)
+
+        with mock.patch.object(pb.subprocess, 'Popen', side_effect=[p_bad_nb, p_good]), \
+             mock.patch.object(pb.os, 'set_blocking', side_effect=fail_first_nb):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            self.assertTrue(disc.request(200.0))
+            self.assertTrue(p_bad_nb.killed)
+            self.assertIs(disc.proc, p_good)
+            self.assertEqual(disc.poll(200.05, [p_good.stdout]), (True, 'performance'))
+
+        # 3. monitor() failing os.set_blocking() returns None without calling wait().
+        p_mon_bad = NoWaitProc(output=None, exit_on_poll=1)
+        self.addCleanup(lambda: (not p_mon_bad.stdout.closed) and p_mon_bad.stdout.close())
+        with mock.patch.object(pb.subprocess, 'Popen', return_value=p_mon_bad), \
+             mock.patch.object(pb.os, 'set_blocking', side_effect=OSError(errno.EINVAL, 'bad')):
+            self.assertIsNone(pb.monitor())
+            self.assertTrue(p_mon_bad.killed)
+
+    def test_r4_20_monitor_incomplete_line_and_eof_never_block_budget_or_call_wait(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+
+        r_mon, w_mon = os.pipe()
+        real_stdout = os.fdopen(r_mon, 'rb', buffering=0)
+        self.addCleanup(real_stdout.close)
+
+        class StrictStdout:
+            def fileno(self):
+                return real_stdout.fileno()
+            def close(self):
+                real_stdout.close()
+            def readline(self, *a, **k):
+                raise AssertionError('blocking readline() is forbidden on monitor')
+
+        class StrictMonitor:
+            def __init__(self):
+                self.stdout = StrictStdout()
+                self._polls = 0
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.terminated = True
+
+            def poll(self):
+                self._polls += 1
+                return 0 if self._polls >= 3 else None
+
+            def wait(self, *a, **k):
+                raise AssertionError('blocking wait() is forbidden on monitor')
+
+        mon = StrictMonitor()
+        now = [100.0]
+        step_count = [0]
+        phase = [0]
+        w_open = [True]
+
+        def close_w():
+            if w_open[0]:
+                w_open[0] = False
+                os.close(w_mon)
+        self.addCleanup(close_w)
+
+        def make_prof_proc(name):
+            r, w = os.pipe()
+            os.write(w, ('s "%s"\n' % name).encode())
+            os.close(w)
+            p = types.SimpleNamespace(
+                stdout=os.fdopen(r, 'rb', buffering=0),
+                poll=lambda: 0,
+                kill=lambda: None,
+                wait=lambda *a, **k: (_ for _ in ()).throw(AssertionError('wait forbidden')),
+            )
+            self.addCleanup(lambda obj=p: (not obj.stdout.closed) and obj.stdout.close())
+            return p
+
+        profile_replies = ['power-saver', 'power-saver', 'balanced']
+
+        def fake_popen(*_a, **_kw):
+            name = profile_replies.pop(0) if profile_replies else 'balanced'
+            return make_prof_proc(name)
+
+        real_step = pb.step
+
+        def counting_step(*args):
+            step_count[0] += 1
+            return real_step(*args)
+
+        def fake_select(fds, _w, _x, timeout):
+            phase[0] += 1
+            if phase[0] == 1:
+                # Initial async discovery resolves 'power-saver' (zero sync active_profile!).
+                return [f for f in fds if f is not mon.stdout], [], []
+            if phase[0] == 2:
+                # Write an INCOMPLETE monitor line (no newline): must NOT block!
+                os.write(w_mon, b'{"type":"signal",')
+                return [mon.stdout], [], []
+            if phase[0] in (3, 4, 5):
+                # Budget 100 ms ticks keep firing right on schedule while partial line is buffered!
+                self.assertLessEqual(timeout, pb.PERIOD + 1e-6)
+                now[0] += timeout
+                return [], [], []
+            if phase[0] == 6:
+                # Complete the monitor line -> triggers async discovery.
+                os.write(w_mon, b'"member":"PropertiesChanged"}\n')
+                return [mon.stdout], [], []
+            if phase[0] == 7:
+                return [f for f in fds if f is not mon.stdout], [], []
+            if phase[0] == 8:
+                # Close monitor (EOF): must retire + reap via poll(), NEVER call wait()!
+                close_w()
+                return [mon.stdout], [], []
+            if phase[0] in (9, 10, 11, 12):
+                now[0] += (timeout or 0.05)
+                return [], [], []
+            raise Done()
+
+        mon_calls = [0]
+
+        def fake_monitor():
+            mon_calls[0] += 1
+            return mon if mon_calls[0] == 1 else None
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'monitor', fake_monitor), \
+             mock.patch.object(pb, 'step', counting_step), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.subprocess, 'Popen', side_effect=fake_popen), \
+             mock.patch.object(pb.subprocess, 'run', side_effect=AssertionError('sync run forbidden')), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            with self.assertRaises(Done):
+                pb.main()
+        # Budget stepped at least 3 times while the partial monitor line sat buffered,
+        # and mon was retired + reaped via poll() without ever calling wait() or readline()!
+        self.assertGreaterEqual(step_count[0], 3)
+        self.assertTrue(mon.terminated)
+        self.assertGreaterEqual(mon._polls, 3)
+
+    def test_r5_21_drain_tristate_eagain_error_and_strict_profile_validation(self):
+        # 1. Process exits while pipe temporarily hits BlockingIOError ('again') with truncated
+        #    fragment b's "power-': must keep waiting nonblockingly until genuine EOF, NEVER parse 'power-'!
+        r1, w1 = os.pipe()
+        os.write(w1, b's "power-')
+        p1 = types.SimpleNamespace(
+            stdout=os.fdopen(r1, 'rb', buffering=0),
+            poll=lambda: 0,
+            kill=lambda: None,
+            wait=lambda *a, **k: (_ for _ in ()).throw(AssertionError('wait forbidden')),
+        )
+        self.addCleanup(lambda: (not p1.stdout.closed) and p1.stdout.close())
+        w1_open = [True]
+        def close_w1():
+            if w1_open[0]:
+                w1_open[0] = False
+                os.close(w1)
+        self.addCleanup(close_w1)
+
+        with mock.patch.object(pb.subprocess, 'Popen', return_value=p1):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(100.0)
+            # rc==0, but stdout has no EOF yet (EAGAIN after b's "power-'): must stay pending!
+            self.assertEqual(disc.poll(100.1, [p1.stdout]), (False, None))
+            self.assertTrue(disc.active)
+            self.assertEqual(disc.fds(), [p1.stdout])
+            self.assertIsNotNone(disc.next_deadline())
+            # Now remaining bytes + genuine EOF arrive -> resolves cleanly to 'power-saver'!
+            os.write(w1, b'saver"\n')
+            close_w1()
+            self.assertEqual(disc.poll(100.2, [p1.stdout]), (True, 'power-saver'))
+            self.assertFalse(disc.active)
+
+        # 2. Hard read OSError (EIO) after partial output must NOT be treated as EOF;
+        #    provider fails over cleanly to provider 1 instead of returning truncated 'power-'!
+        r_err, w_err = os.pipe()
+        os.write(w_err, b's "power-')
+        os.close(w_err)
+        p_err = types.SimpleNamespace(
+            stdout=os.fdopen(r_err, 'rb', buffering=0),
+            poll=lambda: 0,
+            kill=lambda: None,
+        )
+        r_ok, w_ok = os.pipe()
+        os.write(w_ok, b's "balanced"\n')
+        os.close(w_ok)
+        p_ok = types.SimpleNamespace(
+            stdout=os.fdopen(r_ok, 'rb', buffering=0),
+            poll=lambda: 0,
+            kill=lambda: None,
+        )
+        self.addCleanup(lambda: (not p_err.stdout.closed) and p_err.stdout.close())
+        self.addCleanup(lambda: (not p_ok.stdout.closed) and p_ok.stdout.close())
+        err_fd = p_err.stdout.fileno()
+        err_reads = [0]
+        real_read = os.read
+
+        def read_then_eio(fd, n):
+            if fd == err_fd:
+                err_reads[0] += 1
+                if err_reads[0] == 1:
+                    return real_read(fd, n)
+                raise OSError(errno.EIO, 'pipe read error')
+            return real_read(fd, n)
+
+        with mock.patch.object(pb.subprocess, 'Popen', side_effect=[p_err, p_ok]), \
+             mock.patch.object(pb.os, 'read', side_effect=read_then_eio):
+            disc = pb.AsyncProfileDiscovery(timeout=5.0)
+            disc.request(200.0)
+            # Provider 0 hits EIO -> falls over to Provider 1 (does NOT return 'power-'!).
+            self.assertEqual(disc.poll(200.1, [p_err.stdout]), (False, None))
+            self.assertIs(disc.proc, p_ok)
+            self.assertEqual(disc.poll(200.2, [p_ok.stdout]), (True, 'balanced'))
+
+        # 3. Truncated / incomplete / unknown profile outputs even at genuine EOF are rejected!
+        for bad_out in (b's "power-', b's "balanc', b's "power-saver"', b's "unknown"\n', b's ""\n', b'\n'):
+            r_b, w_b = os.pipe()
+            os.write(w_b, bad_out)
+            os.close(w_b)
+            p_b = types.SimpleNamespace(
+                stdout=os.fdopen(r_b, 'rb', buffering=0),
+                poll=lambda: 0,
+                kill=lambda: None,
+            )
+            self.addCleanup(lambda obj=p_b: (not obj.stdout.closed) and obj.stdout.close())
+            with mock.patch.object(pb.subprocess, 'Popen', return_value=p_b):
+                disc = pb.AsyncProfileDiscovery(providers=(pb.PPD[0],), timeout=5.0)
+                disc.request(300.0)
+                self.assertEqual(disc.poll(300.1, [p_b.stdout]), (True, None), bad_out)
+
+    def test_r5_22_signal_during_kernel_handoff_deferred_and_restores_balanced(self):
+        # 1. SIGTERM arriving immediately after writing 'low-power' to apple-clpc (before
+        #    hand_over() finishes readback/returns) MUST be deferred so handoff bookkeeping
+        #    completes and shutdown restores apple-clpc back to 'balanced'!
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, profile='balanced')
+
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: 0)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        signals = {}
+        status = []
+        sig_fired = [False]
+        real_open = open
+
+        class SignalAfterWriteFile:
+            def __init__(self, f):
+                self._f = f
+            def __enter__(self):
+                return self
+            def write(self, data):
+                res = self._f.write(data)
+                self._f.flush()
+                if not sig_fired[0] and data == 'low-power':
+                    sig_fired[0] = True
+                    # Deliver SIGTERM right after kernel write succeeds, before hand_over() returns!
+                    signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+                return res
+            def __exit__(self, *exc):
+                return self._f.__exit__(*exc)
+
+        def wrapped_open(path, mode='r', *args, **kwargs):
+            f = real_open(path, mode, *args, **kwargs)
+            if str(path) == str(profile_path) and 'w' in mode:
+                return SignalAfterWriteFile(f)
+            return f
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', status.append), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch('builtins.open', side_effect=wrapped_open):
+            pb.main()
+
+        self.assertTrue(sig_fired[0])
+        self.assertEqual(profile_path.read_text().strip(), 'balanced')
+        self.assertEqual(status[-1], {'profile': None, 'capping': False})
+
+        # 2. Failed write in KernelHandlers.hand_over() rolls back self.wrote cleanly.
+        profile_path.write_text('balanced\n')
+        kh = pb.KernelHandlers(str(classes))
+        with mock.patch.object(pb, 'open', failing_writes(errno.EIO), create=True), \
+             mock.patch.object(pb, 'log', lambda *_: None):
+            kh.hand_over('power-saver')
+        self.assertEqual(kh.wrote, {})
+
+        # 3. Self-pipe wakes real select() immediately on SIGTERM even with timeout=None.
+        profile_path.write_text('balanced\n')
+        signals2 = {}
+        r2, w2 = os.pipe()
+        mon2 = types.SimpleNamespace(stdout=os.fdopen(r2, 'rb', buffering=0), terminate=lambda: None, poll=lambda: 0)
+        self.addCleanup(mon2.stdout.close)
+        self.addCleanup(lambda: os.close(w2))
+        real_select = pb.select.select
+
+        def select_and_sigterm(watched, _w, _x, timeout):
+            self.assertIsNone(timeout)
+            signals2[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            return real_select(watched, _w, _x, 1.0)
+
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', lambda: mon2), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', signals2.__setitem__), \
+             mock.patch.object(pb.select, 'select', select_and_sigterm):
+            pb.main()
+        self.assertEqual(profile_path.read_text().strip(), 'balanced')
+
+    def test_r6_06_exceptional_exit_releases_kernel_handler_and_caps_with_isolation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, profile='balanced')
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        # Inject a failure in one cluster's end() to prove error isolation so the
+        # other cluster AND kernel.release() STILL restore hardware cleanly!
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        built = []
+
+        def make_clusters():
+            cl = real_clusters(str(fake.sys), str(fake.dt))
+            built.extend(cl)
+            orig_end0 = cl[0].end
+            def exploding_end():
+                orig_end0()
+                raise RuntimeError('cluster0 end boom')
+            cl[0].end = exploding_end
+            return cl
+
+        status = []
+
+        def boom_select(*_):
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            # Also manually cap cluster1 to confirm cluster1.end() runs despite cluster0 exploding!
+            built[1].write(1704000)
+            raise OSError(errno.EIO, 'budget loop boom')
+
+        with mock.patch.object(pb, 'clusters', make_clusters), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', status.append), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.select, 'select', boom_select):
+            with self.assertRaisesRegex(OSError, 'budget loop boom'):
+                pb.main()
+
+        # Original exception propagated; kernel handler restored to balanced AND
+        # cluster1 cap dropped to UNBOUNDED despite cluster0 raising!
+        self.assertEqual(profile_path.read_text().strip(), 'balanced')
+        self.assertEqual(int((fake.sys / 'cpufreq' / 'policy2' / 'scaling_max_freq').read_text().strip()),
+                         pb.UNBOUNDED)
+        self.assertEqual(status[-1], {'profile': None, 'capping': False})
+
+    def test_r6_11_failed_kernel_handoff_retried_and_release_retries_and_retains(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, profile='balanced')
+
+        # 1. Start in power-saver (sets low-power), transition to balanced while the
+        #    first write of 'balanced' raises EBUSY -> next select timeout MUST be finite
+        #    (next_kernel_retry), and retry succeeds leaving handler in 'balanced'!
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        real_open = open
+        fail_balanced_writes = {'remaining': 0}
+
+        def flakey_profile_open(path, mode='r', *args, **kwargs):
+            if str(path) == str(profile_path) and 'w' in mode and fail_balanced_writes['remaining'] > 0:
+                fail_balanced_writes['remaining'] -= 1
+                raise OSError(errno.EBUSY, 'transient clpc write busy')
+            return real_open(path, mode, *args, **kwargs)
+
+        profiles = ['power-saver', 'balanced']
+        cur_prof = ['power-saver']
+        def next_prof():
+            if profiles:
+                cur_prof[0] = profiles.pop(0)
+            return cur_prof[0]
+
+        now = [100.0]
+        signals = {}
+        phase = [0]
+        obs = {}
+
+        def fake_select(watched, _w, _x, timeout):
+            phase[0] += 1
+            if phase[0] == 1:
+                self.assertEqual(profile_path.read_text().strip(), 'low-power')
+                # Switch to balanced while first write fails with EBUSY!
+                fail_balanced_writes['remaining'] = 1
+                os.write(w_mon, b'{}\n')
+                return [mon.stdout], [], []
+            if phase[0] == 2:
+                # Handler is STILL low-power -> next_kernel_retry MUST be armed (finite, NOT None)!
+                obs['after_fail_handler'] = profile_path.read_text().strip()
+                obs['retry_timeout'] = timeout
+                self.assertIsNotNone(timeout)
+                self.assertLessEqual(timeout, pb.KERNEL_RETRY_INITIAL + 1e-6)
+                now[0] += timeout
+                return [], [], []
+            if phase[0] == 3:
+                # Retry succeeded -> handler is now 'balanced' and timeout is None!
+                obs['after_retry_handler'] = profile_path.read_text().strip()
+                obs['idle_timeout'] = timeout
+                signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+                return [], [], []
+            return [], [], []
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', next_prof), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch.object(pb.select, 'select', fake_select), \
+             mock.patch('builtins.open', side_effect=flakey_profile_open):
+            pb.main()
+
+        self.assertEqual(obs['after_fail_handler'], 'low-power')
+        self.assertEqual(obs['after_retry_handler'], 'balanced')
+        self.assertIsNone(obs['idle_timeout'])
+
+        # 2. Transient release() failure retries within deadline and restores 'balanced';
+        #    persistent release() failure retains unresolved ownership in self.wrote!
+        profile_path.write_text('balanced\n')
+        kh = pb.KernelHandlers(str(classes))
+        with mock.patch.object(pb, 'log', lambda *_: None):
+            kh.hand_over('power-saver')
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            self.assertEqual(kh.wrote, {'platform-profile-0': 'low-power'})
+
+            # Single-shot failure retains self.wrote (does NOT discard ownership!).
+            fail_balanced_writes['remaining'] = 1
+            with mock.patch('builtins.open', side_effect=flakey_profile_open):
+                unresolved = kh.release()
+            self.assertEqual(unresolved, {'platform-profile-0': 'low-power'})
+            self.assertEqual(kh.wrote, {'platform-profile-0': 'low-power'})
+
+            # Transient failure with bounded deadline retries and succeeds cleanly!
+            fail_balanced_writes['remaining'] = 2
+            with mock.patch('builtins.open', side_effect=flakey_profile_open), \
+                 mock.patch.object(pb.time, 'sleep', lambda _dt: None):
+                unresolved2 = kh.release(deadline=pb.time.monotonic() + 1.0, retry_interval=0.01)
+            self.assertEqual(unresolved2, {})
+            self.assertEqual(kh.wrote, {})
+            self.assertEqual(profile_path.read_text().strip(), 'balanced')
+
+            # Device identity recheck on release(): if platform-profile-0 is rebound
+            # to a different driver name, release() MUST NOT write to it!
+            kh.hand_over('power-saver')
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            (classes / 'platform-profile-0' / 'name').write_text('other-driver\n')
+            unresolved3 = kh.release()
+            self.assertEqual(unresolved3, {})
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            (classes / 'platform-profile-0' / 'name').write_text('apple-clpc\n')
+
+    def test_r7_14_shutdown_retries_transient_cpufreq_release_and_reports_unresolved(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        real_clusters, real_handlers = pb.clusters, pb.KernelHandlers
+        built = []
+        def make_clusters():
+            cl = real_clusters(str(fake.sys), str(fake.dt))
+            built.extend(cl)
+            return cl
+
+        # Case 1: Transient EBUSY on first UNBOUNDED write during exceptional shutdown ->
+        # bounded retry drops cap cleanly and publishes capping=False!
+        cap_file = fake.sys / 'cpufreq' / 'policy2' / 'scaling_max_freq'
+        real_os_open = pb.os.open
+        ebusy_left = {'n': 0}
+        def flakey_os_open(path, flags, *args, **kwargs):
+            if str(path) == str(cap_file) and ebusy_left['n'] > 0:
+                ebusy_left['n'] -= 1
+                raise OSError(errno.EBUSY, 'transient cpufreq busy')
+            return real_os_open(path, flags, *args, **kwargs)
+
+        status = []
+        def boom_select(*_):
+            built[1].write(1704000)
+            self.assertEqual(int(cap_file.read_text().strip()), 1704000)
+            ebusy_left['n'] = 1
+            raise OSError(errno.EIO, 'loop crash')
+
+        with mock.patch.object(pb, 'clusters', make_clusters), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(base / 'empty'))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'balanced'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', status.append), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'sleep', lambda _dt: None), \
+             mock.patch.object(pb.select, 'select', boom_select), \
+             mock.patch.object(pb.os, 'open', side_effect=flakey_os_open):
+            with self.assertRaisesRegex(OSError, 'loop crash'):
+                pb.main()
+
+        self.assertEqual(ebusy_left['n'], 0)
+        self.assertEqual(int(cap_file.read_text().strip()), pb.UNBOUNDED)
+        self.assertEqual(built[1]._writer.pending_owners, set())
+        self.assertEqual(status[-1], {'profile': None, 'capping': False})
+
+        # Case 2: Persistent EBUSY exhausts shutdown deadline -> reports capping=True + unresolved_caps!
+        built.clear()
+        status.clear()
+        r_mon2, w_mon2 = os.pipe()
+        mon2 = types.SimpleNamespace(stdout=os.fdopen(r_mon2, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon2.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon2))
+        now = [100.0]
+        def advance_sleep(dt):
+            now[0] += dt
+        def boom_persist(*_):
+            built[1].write(1704000)
+            ebusy_left['n'] = 999
+            raise OSError(errno.EIO, 'loop crash 2')
+
+        with mock.patch.object(pb, 'clusters', make_clusters), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(base / 'empty'))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'balanced'), \
+             mock.patch.object(pb, 'monitor', lambda: mon2), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', status.append), \
+             mock.patch.object(pb.signal, 'signal', lambda *_: None), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.time, 'sleep', advance_sleep), \
+             mock.patch.object(pb.select, 'select', boom_persist), \
+             mock.patch.object(pb.os, 'open', side_effect=flakey_os_open):
+            with self.assertRaisesRegex(OSError, 'loop crash 2'):
+                pb.main()
+
+        self.assertTrue(status[-1]['capping'])
+        self.assertIn('policy2', status[-1]['unresolved_caps'])
+
+    def test_r7_15_kernel_handler_ambiguous_readback_replacement_identity_and_missing_balanced(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, choices='low-power balanced performance', profile='balanced')
+
+        # Case 1: Owned low-power -> ignored 'performance' write + readback EIO ->
+        # shutdown release() MUST still recognize confirmed low-power ownership and restore balanced!
+        kh = pb.KernelHandlers(str(classes))
+        with mock.patch.object(pb, 'log', lambda *_: None):
+            kh.hand_over('power-saver')
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+
+            real_open = open
+            class NoopWriter:
+                def __enter__(self): return self
+                def write(self, _data): return len(_data)
+                def __exit__(self, *a): return False
+
+            read_calls = [0]
+
+            def ignore_perf_write_and_fail_rb(p, mode='r', *a, **k):
+                if str(p) == str(profile_path):
+                    if 'w' in mode:
+                        return NoopWriter()
+                    if 'r' in mode:
+                        read_calls[0] += 1
+                        if read_calls[0] == 2:
+                            raise OSError(errno.EIO, 'readback failed after ignored write')
+                return real_open(p, mode, *a, **k)
+
+            with mock.patch('builtins.open', side_effect=ignore_perf_write_and_fail_rb):
+                kh.hand_over('performance')
+            self.assertEqual(read_calls[0], 2)
+            # Disk STILL reads 'low-power'; release() MUST restore it to 'balanced'!
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            self.assertEqual(kh.release(), {})
+            self.assertEqual(profile_path.read_text().strip(), 'balanced')
+
+        # Case 2: Same-driver ('apple-clpc') device replacement at same pathname ->
+        # release() MUST detect changed inode/realpath and NOT touch replacement device!
+        import shutil
+        with mock.patch.object(pb, 'log', lambda *_: None):
+            kh2 = pb.KernelHandlers(str(classes))
+            kh2.hand_over('power-saver')
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            # Replace directory with a brand-new device at the same path & same driver name!
+            shutil.rmtree(classes / 'platform-profile-0')
+            new_prof = handler(classes, name='apple-clpc', profile='low-power')
+            self.assertEqual(kh2.release(), {})
+            # Replacement device MUST remain untouched ('low-power')!
+            self.assertEqual(new_prof.read_text().strip(), 'low-power')
+
+        # Case 3: Owned low-power handler temporarily omits 'balanced' from choices ->
+        # release() MUST retain unresolved ownership instead of returning {}!
+        new_prof.write_text('balanced\n')
+        (classes / 'platform-profile-0' / 'choices').write_text('low-power balanced\n')
+        with mock.patch.object(pb, 'log', lambda *_: None):
+            kh3 = pb.KernelHandlers(str(classes))
+            kh3.hand_over('power-saver')
+            self.assertEqual(new_prof.read_text().strip(), 'low-power')
+            (classes / 'platform-profile-0' / 'choices').write_text('low-power performance\n')
+            unresolved = kh3.release()
+            self.assertEqual(unresolved, {'platform-profile-0': 'low-power'})
+            self.assertEqual(kh3.wrote, {'platform-profile-0': 'low-power'})
+            # Once 'balanced' reappears in choices, release() restores it cleanly!
+            (classes / 'platform-profile-0' / 'choices').write_text('low-power balanced performance\n')
+            self.assertEqual(kh3.release(), {})
+            self.assertEqual(new_prof.read_text().strip(), 'balanced')
+
+    def test_r7_16_initial_kernel_enum_failure_enters_event_loop_with_retry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, profile='balanced')
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        real_listdir = pb.os.listdir
+        fail_enum = {'remaining': 2}  # fail startup probe + initial hand_over, then recover!
+        def flakey_listdir(p):
+            if str(p) == str(classes) and fail_enum['remaining'] > 0:
+                fail_enum['remaining'] -= 1
+                raise OSError(errno.EIO, 'transient sysfs enum failure')
+            return real_listdir(p)
+
+        now = [100.0]
+        signals = {}
+        phase = [0]
+        obs = {}
+
+        def fake_select(watched, _w, _x, timeout):
+            phase[0] += 1
+            if phase[0] == 1:
+                # Entered active event loop (did NOT call signal.pause()) with finite retry timeout!
+                obs['p1_timeout'] = timeout
+                self.assertIsNotNone(timeout)
+                self.assertLessEqual(timeout, pb.KERNEL_RETRY_INITIAL + 1e-6)
+                now[0] += timeout
+                return [], [], []
+            obs['p2_profile'] = profile_path.read_text().strip()
+            signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            return [], [], []
+
+        real_handlers = pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: None), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.os, 'listdir', side_effect=flakey_listdir), \
+             mock.patch.object(pb.signal, 'pause', side_effect=AssertionError('must not pause on enum failure')), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            pb.main()
+
+        self.assertEqual(obs['p2_profile'], 'low-power')
+
+    def test_r8_16_headroom_shutdown_isolates_per_policy_exceptions_and_unregisters_atexit(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        for pname, cpus in (('policy0', '0 1'), ('policy1', '2 3')):
+            pdir = base / pname
+            pdir.mkdir(parents=True)
+            (pdir / 'related_cpus').write_text(cpus + '\n')
+            (pdir / 'cpuinfo_min_freq').write_text('1500000\n')
+            (pdir / 'cpuinfo_max_freq').write_text('3000000\n')
+            (pdir / 'scaling_max_freq').write_text('3000000\n')
+            (pdir / 'scaling_available_frequencies').write_text('1500000 2242800 3000000\n')
+        p0_file = base / 'policy0' / 'scaling_max_freq'
+        p1_file = base / 'policy1' / 'scaling_max_freq'
+
+        class BoomAfterReleasePolicy(pb.SteppedPolicy):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.end_calls = 0
+
+            def end(self):
+                self.end_calls += 1
+                super().end()
+                raise RuntimeError('policy0 end boom')
+
+        pol0 = BoomAfterReleasePolicy(str(base / 'policy0'), 0.5)
+        pol1 = pb.SteppedPolicy(str(base / 'policy1'), 0.5)
+        headroom = pb.GpuHeadroom([pol0, pol1], pb.GpuStats(str(base / 'none')), find_temp=lambda: None)
+        pb.bind_shared_writers([], headroom)
+        # Cap BOTH policies independently!
+        pol0.lower()
+        pol1.lower()
+        self.assertEqual(p0_file.read_text().strip(), '2242800')
+        self.assertEqual(p1_file.read_text().strip(), '2242800')
+        headroom.said = True
+
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        statuses = []
+        unregistered = []
+        signals = {}
+
+        def stop_on_first_select(*_):
+            signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            return [], [], []
+
+        real_handlers = pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: None), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(base / 'empty'))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: headroom), \
+             mock.patch.object(pb, 'active_profile', lambda: 'balanced'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda st: statuses.append(dict(st))), \
+             mock.patch.object(pb.atexit, 'register', lambda fn: None), \
+             mock.patch.object(pb.atexit, 'unregister', lambda fn: unregistered.append(fn)), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch.object(pb.select, 'select', stop_on_first_select):
+            pb.main()
+
+        # Policy0 raised in end(), yet policy1 MUST ALSO have released its cap!
+        self.assertGreaterEqual(pol0.end_calls, 1)
+        self.assertEqual(p0_file.read_text().strip(), str(pb.UNBOUNDED))
+        self.assertEqual(p1_file.read_text().strip(), str(pb.UNBOUNDED))
+        self.assertFalse(statuses[-1]['capping'])
+        self.assertNotIn('unresolved_caps', statuses[-1])
+        self.assertIn(headroom.end, unregistered)
+
+    def test_r8_17_kernel_handler_mid_operation_replacement_blocked_by_pinned_fd_fstat(self):
+        import shutil
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, name='apple-clpc', choices='low-power balanced performance', profile='balanced')
+
+        # Subcase A: Replace handler with a NEW same-name ('apple-clpc') device
+        # AFTER release() reads profile and BEFORE release() writes 'balanced'!
+        kh = pb.KernelHandlers(str(classes))
+        with mock.patch.object(pb, 'log', lambda *_: None):
+            kh.hand_over('power-saver')
+            self.assertEqual(profile_path.read_text().strip(), 'low-power')
+            orig_pin = kh._pin_and_inspect
+            replaced = {'done': False, 'new_prof': None}
+
+            def pin_then_replace(dev):
+                res = orig_pin(dev)
+                if not replaced['done']:
+                    replaced['done'] = True
+                    shutil.rmtree(classes / dev)
+                    replaced['new_prof'] = handler(classes, name='apple-clpc',
+                                                   choices='low-power balanced performance',
+                                                   profile='low-power')
+                return res
+
+            with mock.patch.object(kh, '_pin_and_inspect', side_effect=pin_then_replace):
+                unresolved = kh.release()
+            self.assertEqual(unresolved, {})
+            self.assertEqual(kh.wrote, {})
+            # New replacement device MUST remain untouched ('low-power')!
+            self.assertEqual(replaced['new_prof'].read_text().strip(), 'low-power')
+
+        # Subcase B: Replace enumerated 'apple-clpc' with a DIFFERENT driver
+        # AFTER devices() lists it and BEFORE hand_over() pins/writes it!
+        shutil.rmtree(classes / 'platform-profile-0')
+        handler(classes, name='apple-clpc', choices='low-power balanced', profile='balanced')
+        kh2 = pb.KernelHandlers(str(classes))
+        orig_devices = kh2.devices
+        other_prof = [None]
+
+        def devices_then_swap_driver():
+            devs = orig_devices()
+            shutil.rmtree(classes / 'platform-profile-0')
+            other_prof[0] = handler(classes, name='other-driver', choices='low-power balanced', profile='balanced')
+            return devs
+
+        with mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(kh2, 'devices', side_effect=devices_then_swap_driver):
+            state, held = kh2.hand_over('power-saver')
+        self.assertIsNone(held)
+        self.assertEqual(state, {})
+        self.assertEqual(other_prof[0].read_text().strip(), 'balanced')
+        self.assertTrue(kh2.needs_retry)
+
+        # Subcase C: Replace with a NEW 'apple-clpc' device AFTER hand_over()
+        # reads profile and BEFORE _write_profile_in_dir() writes 'low-power'!
+        shutil.rmtree(classes / 'platform-profile-0')
+        handler(classes, name='apple-clpc', choices='low-power balanced', profile='balanced')
+        kh3 = pb.KernelHandlers(str(classes))
+        orig_pin3 = kh3._pin_and_inspect
+        swapped3 = [None]
+
+        def pin_then_replace_handover(dev):
+            res = orig_pin3(dev)
+            if swapped3[0] is None:
+                shutil.rmtree(classes / dev)
+                swapped3[0] = handler(classes, name='apple-clpc', choices='low-power balanced', profile='balanced')
+            return res
+
+        with mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(kh3, '_pin_and_inspect', side_effect=pin_then_replace_handover):
+            state3, held3 = kh3.hand_over('power-saver')
+        self.assertIsNone(held3)
+        self.assertEqual(state3, {})
+        self.assertEqual(swapped3[0].read_text().strip(), 'balanced')
+        self.assertTrue(kh3.needs_retry)
+
+    def test_r8_18_missing_runtime_choice_arms_kernel_retry_and_reconciles(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, choices='low-power balanced performance', profile='balanced')
+        choices_path = classes / 'platform-profile-0' / 'choices'
+
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        cur_prof = ['power-saver']
+        now = [100.0]
+        signals = {}
+        phase = [0]
+        obs = {}
+
+        def fake_select(watched, _w, _x, timeout):
+            phase[0] += 1
+            if phase[0] == 1:
+                self.assertEqual(profile_path.read_text().strip(), 'low-power')
+                # Remove 'balanced' from choices and switch profile to 'balanced'!
+                choices_path.write_text('low-power performance\n')
+                cur_prof[0] = 'balanced'
+                os.write(w_mon, b'changed\n')
+                return [mon.stdout], [], []
+            if phase[0] == 2:
+                # Daemon still owns 'low-power' while 'balanced' is missing ->
+                # MUST arm finite next_kernel_retry timeout (NEVER None)!
+                obs['p2_profile'] = profile_path.read_text().strip()
+                obs['p2_timeout'] = timeout
+                self.assertIsNotNone(timeout)
+                self.assertLessEqual(timeout, pb.KERNEL_RETRY_INITIAL + 1e-6)
+                # Restore 'balanced' in choices and advance to retry deadline!
+                choices_path.write_text('low-power balanced performance\n')
+                now[0] += timeout
+                return [], [], []
+            obs['p3_profile'] = profile_path.read_text().strip()
+            obs['p3_timeout'] = timeout
+            signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            return [], [], []
+
+        real_handlers = pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: None), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: cur_prof[0]), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            pb.main()
+
+        self.assertEqual(obs['p2_profile'], 'low-power')
+        self.assertEqual(obs['p3_profile'], 'balanced')
+        self.assertIsNone(obs['p3_timeout'])
+
+    def test_r8_19_partial_startup_enumeration_missing_choices_enters_event_loop(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        classes = base / 'class'
+        dev_dir = classes / 'platform-profile-0'
+        dev_dir.mkdir(parents=True)
+        (dev_dir / 'name').write_text('apple-clpc\n')
+        (dev_dir / 'profile').write_text('balanced\n')
+        # 'choices' is temporarily missing (FileNotFoundError while dev_dir exists)!
+
+        kh_probe = pb.KernelHandlers(str(classes))
+        self.assertEqual(kh_probe.devices(), [])
+        self.assertTrue(kh_probe._enum_failed)
+        self.assertTrue(kh_probe.needs_retry)
+
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        now = [100.0]
+        signals = {}
+        phase = [0]
+        obs = {}
+
+        def fake_select(watched, _w, _x, timeout):
+            phase[0] += 1
+            if phase[0] == 1:
+                obs['p1_timeout'] = timeout
+                self.assertIsNotNone(timeout)
+                self.assertLessEqual(timeout, pb.KERNEL_RETRY_INITIAL + 1e-6)
+                # Populate choices before retry deadline!
+                (dev_dir / 'choices').write_text('low-power balanced performance\n')
+                now[0] += timeout
+                return [], [], []
+            obs['p2_profile'] = (dev_dir / 'profile').read_text().strip()
+            signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            return [], [], []
+
+        real_handlers = pb.KernelHandlers
+        with mock.patch.object(pb, 'clusters', lambda: None), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: real_handlers(str(classes))), \
+             mock.patch.object(pb, 'load_config', dict), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda *_: None), \
+             mock.patch.object(pb.signal, 'pause', side_effect=AssertionError('must not pause on partial enum')), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            pb.main()
+
+        self.assertEqual(obs['p2_profile'], 'low-power')
+
+    def test_f05_failed_pinned_inspection_schedules_kernel_retry_and_drops_duplicate_cap(self):
+        # F-05: KernelHandlers.devices() enumerates 'apple-clpc' (which ALREADY
+        # holds 'low-power' independently of Aurora), then _pin_and_inspect()
+        # hits a transient OSError(EIO) BEFORE 'value' is assigned.
+        # MUST set _enum_failed=True (needs_retry=True) and arm next_kernel_retry
+        # so the duplicate userspace CPU budget cap is dropped once inspection succeeds!
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        fake = FakeSystem(base)
+        classes = base / 'class'
+        classes.mkdir()
+        profile_path = handler(classes, name='apple-clpc', choices='low-power balanced performance', profile='low-power')
+
+        real_handlers = pb.KernelHandlers
+        kh = real_handlers(str(classes))
+        orig_pin = kh._pin_and_inspect
+        fail_pin = {'remaining': 1}
+
+        def flaky_pin(dev):
+            if fail_pin['remaining'] > 0:
+                fail_pin['remaining'] -= 1
+                raise OSError(errno.EIO, 'transient pinned inspection failure')
+            return orig_pin(dev)
+
+        kh._pin_and_inspect = flaky_pin
+
+        r_mon, w_mon = os.pipe()
+        mon = types.SimpleNamespace(stdout=os.fdopen(r_mon, 'rb', buffering=0), terminate=lambda: None, poll=lambda: None)
+        self.addCleanup(mon.stdout.close)
+        self.addCleanup(lambda: os.close(w_mon))
+
+        now = [100.0]
+        signals = {}
+        statuses = []
+        phase = [0]
+        obs = {}
+
+        def fake_select(watched, _w, _x, timeout):
+            phase[0] += 1
+            if phase[0] == 1:
+                # After initial transient _pin_and_inspect() EIO:
+                # kernel.needs_retry MUST be True and finite retry timeout armed!
+                obs['p1_enum_failed'] = kh._enum_failed
+                obs['p1_needs_retry'] = kh.needs_retry
+                obs['p1_timeout'] = timeout
+                self.assertTrue(kh.needs_retry)
+                self.assertIsNotNone(timeout)
+                # Run a budget tick before the retry to exercise real releases.
+                self.assertAlmostEqual(timeout, pb.PERIOD)
+                now[0] += timeout
+                return [], [], []
+            if phase[0] == 2:
+                for policy in ('policy0', 'policy2'):
+                    maximum = fake.sys / 'cpufreq' / policy / 'scaling_max_freq'
+                    self.assertLess(int(maximum.read_text()), int((maximum.parent / 'cpuinfo_max_freq').read_text()))
+                now[0] = 100.0 + pb.KERNEL_RETRY_INITIAL
+                return [], [], []
+            # After kernel retry succeeded: kernel 'apple-clpc' holds power-saver,
+            # userspace CPU caps are released, and needs_retry is False!
+            obs['p2_needs_retry'] = kh.needs_retry
+            obs['p2_timeout'] = timeout
+            obs['p2_status'] = dict(statuses[-1]) if statuses else {}
+            obs['p2_policy0_max'] = (fake.sys / 'cpufreq' / 'policy0' / 'scaling_max_freq').read_text().strip()
+            obs['p2_policy2_max'] = (fake.sys / 'cpufreq' / 'policy2' / 'scaling_max_freq').read_text().strip()
+            signals[pb.signal.SIGTERM](pb.signal.SIGTERM, None)
+            return [], [], []
+
+        real_clusters = pb.clusters
+        with mock.patch.object(pb, 'clusters', lambda: real_clusters(str(fake.sys), str(fake.dt))), \
+             mock.patch.object(pb, 'KernelHandlers', lambda: kh), \
+             mock.patch.object(pb, 'load_config', lambda: {'budget_mw': '1'}), \
+             mock.patch.object(pb.CpuTimes, 'busy', lambda self: dict.fromkeys(range(4), 1.0)), \
+             mock.patch.object(pb, 'gpu_headroom', lambda conf: None), \
+             mock.patch.object(pb, 'active_profile', lambda: 'power-saver'), \
+             mock.patch.object(pb, 'monitor', lambda: mon), \
+             mock.patch.object(pb, 'log', lambda *_: None), \
+             mock.patch.object(pb, 'write_status', lambda st: statuses.append(dict(st))), \
+             mock.patch.object(pb.signal, 'signal', signals.__setitem__), \
+             mock.patch.object(pb.time, 'monotonic', lambda: now[0]), \
+             mock.patch.object(pb.select, 'select', fake_select):
+            pb.main()
+
+        self.assertTrue(obs['p1_enum_failed'])
+        self.assertTrue(obs['p1_needs_retry'])
+        self.assertFalse(obs['p2_needs_retry'])
+        self.assertIsNone(obs['p2_timeout'])
+        self.assertEqual(obs['p2_status']['reason'], 'kernel apple-clpc holds power-saver')
+        self.assertEqual(obs['p2_status']['kernel_profiles'], {'platform-profile-0': 'low-power'})
+        self.assertFalse(obs['p2_status']['capping'])
+        self.assertEqual(obs['p2_policy0_max'], str(pb.UNBOUNDED))
+        self.assertEqual(obs['p2_policy2_max'], str(pb.UNBOUNDED))
+        # Kernel profile remained 'low-power' (Aurora never claimed ownership of it).
+        self.assertEqual(profile_path.read_text().strip(), 'low-power')
 
 
 if __name__ == '__main__':
