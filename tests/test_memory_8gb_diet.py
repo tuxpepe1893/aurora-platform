@@ -102,13 +102,13 @@ class Memory8GBDietTests(unittest.TestCase):
             'MALLOC_ARENA_MAX=2',
         ]
         expected_16gb = [
-            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=4',
-            'MALLOC_ARENA_MAX=4',
+            'GLIBC_TUNABLES=glibc.malloc.hugetlb=0:glibc.malloc.arena_max=8',
+            'MALLOC_ARENA_MAX=8',
         ]
         # 7.3 GiB (MacBook Neo), 8 GiB, and exact 9 GiB boundary use arena_max=2.
         for kib in (7651440, 8388608, 9437184):
             self.assertEqual(self._run_generator(self.usr_gen, kib), expected_8gb)
-        # 9 GiB + 1 KiB through 18 GiB (including 15.08 GiB M4 16 GB Air) use arena_max=4.
+        # 9 GiB + 1 KiB through 18 GiB (including 15.08 GiB M4 16 GB Air) use arena_max=8.
         for kib in (9437185, 15812608, 16777216, 18874368):
             self.assertEqual(self._run_generator(self.usr_gen, kib), expected_16gb)
         # Above 18 GiB (e.g. 18 GiB + 1 KiB, 24 GiB, 32 GiB) emits nothing.
@@ -121,7 +121,7 @@ class Memory8GBDietTests(unittest.TestCase):
 
     def test_generator_respects_existing_env_overrides(self):
         # User set MALLOC_ARENA_MAX -> omit arena_max from both GLIBC_TUNABLES and MALLOC_ARENA_MAX.
-        for kib, arena in ((7651440, '2'), (15812608, '4')):
+        for kib, arena in ((7651440, '2'), (15812608, '8')):
             out = self._run_generator(self.usr_gen, kib, extra_env={'MALLOC_ARENA_MAX': '8'})
             self.assertEqual(out, [
                 'GLIBC_TUNABLES=glibc.malloc.hugetlb=0',

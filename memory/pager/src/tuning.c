@@ -42,6 +42,26 @@ static bool path_exists(const char *path)
 	return stat(path, &st) == 0;
 }
 
+static int read_sysfs_trimmed(const char *path, char *buf, size_t cap)
+{
+	if (cap < 2)
+		return -EINVAL;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	ssize_t n = read(fd, buf, cap - 1);
+	int saved = errno;
+	close(fd);
+	if (n < 0)
+		return -saved;
+	size_t len = (size_t)n;
+	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+			   buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+		len--;
+	buf[len] = '\0';
+	return 0;
+}
+
 static unsigned int choose_max_pool_pct(const struct pager_config *cfg,
 					uint64_t mem_total_bytes,
 					bool high_density_zswap)
@@ -245,19 +265,36 @@ int pager_apply_tuning(const struct pager_paths *paths,
 		 * A non-zero min_ttl_ms can cause MGLRU kswapd to invoke
 		 * out_of_memory() directly during rapid allocation bursts even
 		 * while free disk swap and reclaimable inactive anon remain.
+		 * When GL2 PTMon is actively mediating page tables ("full" mode),
+		 * enable core MGLRU only ("1") so MMU aging walks do not trigger
+		 * unbatched per-PTE GL2 cmpxchg storms. When PTMon is absent,
+		 * "off", or "regs", full MGLRU ("y") stays enabled.
 		 */
 		snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/enabled", paths->sys_root);
-		if (path_exists(p) && write_sysfs_str(p, "y") == 0) {
-			report->mglru_enabled = true;
-			tuned_any = true;
+		if (path_exists(p)) {
+			char ptmon_mode_path[sizeof(p)];
+			char ptmon_mode[32];
+			const char *mglru_val = "y";
 
-			snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/min_ttl_ms",
+			snprintf(ptmon_mode_path, sizeof(ptmon_mode_path),
+				 "%s/kernel/apple_gl2_ptmon/mode",
 				 paths->sys_root);
-			if (path_exists(p)) {
-				snprintf(numbuf, sizeof(numbuf), "%u",
-					 cfg->lru_gen_min_ttl_ms);
-				if (write_sysfs_str(p, numbuf) == 0)
-					report->active_min_ttl_ms = cfg->lru_gen_min_ttl_ms;
+			if (read_sysfs_trimmed(ptmon_mode_path, ptmon_mode,
+					       sizeof(ptmon_mode)) == 0 &&
+			    strcmp(ptmon_mode, "full") == 0)
+				mglru_val = "1";
+			if (write_sysfs_str(p, mglru_val) == 0) {
+				report->mglru_enabled = true;
+				tuned_any = true;
+
+				snprintf(p, sizeof(p), "%s/kernel/mm/lru_gen/min_ttl_ms",
+					 paths->sys_root);
+				if (path_exists(p)) {
+					snprintf(numbuf, sizeof(numbuf), "%u",
+						 cfg->lru_gen_min_ttl_ms);
+					if (write_sysfs_str(p, numbuf) == 0)
+						report->active_min_ttl_ms = cfg->lru_gen_min_ttl_ms;
+				}
 			}
 		}
 

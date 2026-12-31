@@ -1,6 +1,6 @@
 #!/bin/sh
 # Reduce glibc per-thread arena and 2 MiB THP heap bloat on <= 18 GiB Macs
-# (8 GB: arena_max=2, 16 GB: arena_max=4; matching macOS compact malloc arenas
+# (8 GB: arena_max=2, 16 GB: arena_max=8; matching macOS compact malloc arenas
 # instead of glibc's 8*nproc default of 80+ arenas on 10-core Apple Silicon).
 # Runs at priority 50 (after 30-systemd-environment-d-generator) so owner
 # overrides in /etc/environment, /etc/environment.d/, or
@@ -32,7 +32,7 @@ esac
 if [ "$mem_kib" -le "$MEM_8GB_MAX_KIB" ]; then
     arena_max=2
 elif [ "$mem_kib" -le "$MEM_16GB_MAX_KIB" ]; then
-    arena_max=4
+    arena_max=8
 else
     exit 0
 fi

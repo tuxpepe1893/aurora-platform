@@ -236,6 +236,51 @@ class MemoryPagerTests(unittest.TestCase):
                 '0',
             )
 
+            # PTMon mode gating: only confirmed "full" mode disables MGLRU MMU walks ("1").
+            ptmon_dir = mock / 'sys' / 'kernel' / 'apple_gl2_ptmon'
+            ptmon_dir.mkdir(parents=True)
+            ptmon_mode = ptmon_dir / 'mode'
+            cases = [
+                (None, 'y'),         # directory exists, mode file absent
+                ('off\n', 'y'),
+                ('regs\n', 'y'),
+                ('full\n', '1'),
+                ('unknown\n', 'y'),
+            ]
+            for mode_text, expected in cases:
+                if mode_text is None:
+                    if ptmon_mode.exists():
+                        ptmon_mode.unlink()
+                else:
+                    ptmon_mode.write_text(mode_text)
+                (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').write_text('0x0000\n')
+                res = subprocess.run(
+                    [str(binary), 'apply-tuning', '--root', str(mock),
+                     '--config', str(PAGER_DIR / 'pager.conf')],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(res.stderr, '')
+                self.assertEqual(
+                    (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').read_text().strip(),
+                    expected,
+                    msg=f'ptmon mode={mode_text!r}',
+                )
+
+            # Unreadable mode file (directory instead of regular file) must fall back to "y".
+            ptmon_mode.unlink()
+            ptmon_mode.mkdir()
+            (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').write_text('0x0000\n')
+            res = subprocess.run(
+                [str(binary), 'apply-tuning', '--root', str(mock),
+                 '--config', str(PAGER_DIR / 'pager.conf')],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.stderr, '')
+            self.assertEqual(
+                (mock / 'sys' / 'kernel' / 'mm' / 'lru_gen' / 'enabled').read_text().strip(),
+                'y',
+            )
+
     def test_live_daemon_mock_root_pressure_transitions_and_rss(self):
         cc = _find_cc()
         if not cc:
